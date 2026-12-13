@@ -16,10 +16,24 @@ func FetchPengantin(idUser int64) (*models.Pengantin, error) {
 
 	if idUser > 0 {
 		query := `SELECT id, id_user, calon_pengantin_pria, calon_pengantin_wanita, tanggal_pernikahan, lokasi FROM pengantin WHERE id_user = $1 LIMIT 1`
-		err = database.DB.QueryRow(query, idUser).Scan(&item.ID, &item.IDUser, &item.CalonPengantinPria, &item.CalonPengantinWanita, &item.TanggalPernikahan, &item.Lokasi)
+		err = database.DB.QueryRow(query, idUser).Scan(
+			&item.ID,
+			(*NullInt64)(&item.IDUser),
+			(*NullStr)(&item.CalonPengantinPria),
+			(*NullStr)(&item.CalonPengantinWanita),
+			(*NullStr)(&item.TanggalPernikahan),
+			(*NullStr)(&item.Lokasi),
+		)
 	} else {
 		query := `SELECT id, id_user, calon_pengantin_pria, calon_pengantin_wanita, tanggal_pernikahan, lokasi FROM pengantin LIMIT 1`
-		err = database.DB.QueryRow(query).Scan(&item.ID, &item.IDUser, &item.CalonPengantinPria, &item.CalonPengantinWanita, &item.TanggalPernikahan, &item.Lokasi)
+		err = database.DB.QueryRow(query).Scan(
+			&item.ID,
+			(*NullInt64)(&item.IDUser),
+			(*NullStr)(&item.CalonPengantinPria),
+			(*NullStr)(&item.CalonPengantinWanita),
+			(*NullStr)(&item.TanggalPernikahan),
+			(*NullStr)(&item.Lokasi),
+		)
 	}
 
 	if err != nil {

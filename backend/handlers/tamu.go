@@ -32,7 +32,14 @@ func FetchTamu(idUser int64) ([]models.Tamu, error) {
 	list := make([]models.Tamu, 0)
 	for rows.Next() {
 		var item models.Tamu
-		if err := rows.Scan(&item.ID, &item.IDUser, &item.NamaTamu, &item.Kategori, &item.Kontak, &item.Konfirmasi); err != nil {
+		if err := rows.Scan(
+			&item.ID,
+			(*NullInt64)(&item.IDUser),
+			(*NullStr)(&item.NamaTamu),
+			(*NullStr)(&item.Kategori),
+			(*NullStr)(&item.Kontak),
+			(*NullStr)(&item.Konfirmasi),
+		); err != nil {
 			return nil, err
 		}
 		list = append(list, item)

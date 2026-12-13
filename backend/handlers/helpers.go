@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,42 @@ import (
 	"strconv"
 	"strings"
 )
+
+// NullStr scans a nullable SQL text/date value into a string, converting NULL to "".
+type NullStr string
+
+func (n *NullStr) Scan(value interface{}) error {
+	var ns sql.NullString
+	if err := ns.Scan(value); err != nil {
+		return err
+	}
+	*n = NullStr(ns.String)
+	return nil
+}
+
+// NullInt64 scans a nullable SQL integer value into int64, converting NULL to 0.
+type NullInt64 int64
+
+func (n *NullInt64) Scan(value interface{}) error {
+	var ni sql.NullInt64
+	if err := ni.Scan(value); err != nil {
+		return err
+	}
+	*n = NullInt64(ni.Int64)
+	return nil
+}
+
+// NullFloat64 scans a nullable SQL numeric value into float64, converting NULL to 0.
+type NullFloat64 float64
+
+func (n *NullFloat64) Scan(value interface{}) error {
+	var nf sql.NullFloat64
+	if err := nf.Scan(value); err != nil {
+		return err
+	}
+	*n = NullFloat64(nf.Float64)
+	return nil
+}
 
 // SendJSON writes JSON response with appropriate headers
 func SendJSON(w http.ResponseWriter, statusCode int, data interface{}) {
