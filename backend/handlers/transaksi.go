@@ -32,7 +32,14 @@ func FetchTransaksi(idUser int64) ([]models.Transaksi, error) {
 	list := make([]models.Transaksi, 0)
 	for rows.Next() {
 		var item models.Transaksi
-		if err := rows.Scan(&item.IDTransaksi, &item.IDUser, &item.Tanggal, &item.Keterangan, &item.Kategori, &item.KreditDebit); err != nil {
+		if err := rows.Scan(
+			&item.IDTransaksi,
+			(*NullInt64)(&item.IDUser),
+			(*NullStr)(&item.Tanggal),
+			(*NullStr)(&item.Keterangan),
+			(*NullStr)(&item.Kategori),
+			(*NullFloat64)(&item.KreditDebit),
+		); err != nil {
 			return nil, err
 		}
 		list = append(list, item)

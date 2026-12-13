@@ -32,7 +32,13 @@ func FetchRencana(idUser int64) ([]models.Rencana, error) {
 	list := make([]models.Rencana, 0)
 	for rows.Next() {
 		var item models.Rencana
-		if err := rows.Scan(&item.ID, &item.IDUser, &item.TugasRencana, &item.TglDeadline, &item.Status); err != nil {
+		if err := rows.Scan(
+			&item.ID,
+			(*NullInt64)(&item.IDUser),
+			(*NullStr)(&item.TugasRencana),
+			(*NullStr)(&item.TglDeadline),
+			(*NullStr)(&item.Status),
+		); err != nil {
 			return nil, err
 		}
 		list = append(list, item)

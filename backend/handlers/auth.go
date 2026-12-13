@@ -76,7 +76,13 @@ func Authenticate(username, password string) (*models.User, string, error) {
 	var storedPassword string
 
 	query := `SELECT id_user, username, password, name, role FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1`
-	err := database.DB.QueryRow(query, cleanUsername).Scan(&user.IDUser, &user.Username, &storedPassword, &user.Name, &user.Role)
+	err := database.DB.QueryRow(query, cleanUsername).Scan(
+		&user.IDUser,
+		(*NullStr)(&user.Username),
+		(*NullStr)(&storedPassword),
+		(*NullStr)(&user.Name),
+		(*NullStr)(&user.Role),
+	)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			log.Printf("[AUTH_LOGIN] Percobaan login gagal: user '%s' tidak ditemukan", cleanUsername)
