@@ -1,8 +1,13 @@
 import axios from 'axios';
 import Cookies from 'js-cookie';
 
+// Sesuai frontend/env:
+// Opsi 1 (default): Backend Golang -> http://localhost:8080/api
+// Opsi 2: Google Apps Script Web App -> https://script.google.com/macros/s/.../exec
+const DEFAULT_API_URL = 'http://localhost:8080/api';
+
 const Api = axios.create({
-    baseURL: import.meta.env.VITE_API_URL || '',
+    baseURL: (import.meta.env.VITE_API_URL || DEFAULT_API_URL).trim(),
 });
 
 Api.interceptors.response.use((response) => {

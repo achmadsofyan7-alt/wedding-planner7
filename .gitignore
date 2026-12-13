@@ -28,4 +28,5 @@ humanize_codebase_guide.md
 .env.*
 !.env.example
 .env
+env
 anti-slop/*
