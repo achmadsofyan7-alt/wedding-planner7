@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"wedding-planner-backend/database"
-	"wedding-planner-backend/handlers"
-	"wedding-planner-backend/middleware"
-	"wedding-planner-backend/models"
+	"wedding-planner-backend/backend/database"
+	"wedding-planner-backend/backend/handlers"
+	"wedding-planner-backend/backend/middleware"
+	"wedding-planner-backend/backend/models"
 )
 
 // loadEnv loads environment variables from a .env file if it exists
@@ -49,7 +49,7 @@ func main() {
 		port = "8080"
 	}
 
-	databaseURL := os.Getenv("DATABASE_URL")
+	databaseURL := database.ResolveDatabaseURL()
 	if databaseURL == "" {
 		log.Println("⚠️  DATABASE_URL environment variable is not set!")
 		log.Println("👉 Please set DATABASE_URL in backend/.env with your Supabase PostgreSQL connection string.")

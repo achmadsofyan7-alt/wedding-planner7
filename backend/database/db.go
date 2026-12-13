@@ -4,6 +4,9 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"net/url"
+	"os"
+	"strings"
 	"time"
 
 	_ "github.com/lib/pq"
@@ -11,13 +14,63 @@ import (
 
 var DB *sql.DB
 
+// ResolveDatabaseURL returns the best available Postgres connection string from
+// common local and Vercel-Supabase environment variables, normalized for lib/pq.
+func ResolveDatabaseURL() string {
+	candidates := []string{
+		os.Getenv("DATABASE_URL"),
+		os.Getenv("POSTGRES_URL"),
+		os.Getenv("POSTGRES_PRISMA_URL"),
+		os.Getenv("POSTGRES_URL_NON_POOLING"),
+	}
+	for _, c := range candidates {
+		if trimmed := strings.TrimSpace(c); trimmed != "" {
+			return NormalizePostgresURL(trimmed)
+		}
+	}
+	return ""
+}
+
+// NormalizePostgresURL strips query parameters rejected by github.com/lib/pq
+// (such as Prisma/Supavisor hints) and enables binary_parameters for pooler ports.
+func NormalizePostgresURL(raw string) string {
+	clean := strings.Trim(strings.TrimSpace(raw), `"'`)
+	if clean == "" {
+		return ""
+	}
+
+	u, err := url.Parse(clean)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return clean
+	}
+
+	q := u.Query()
+	for _, unsupported := range []string{"pgbouncer", "supa", "workaround", "connection_limit"} {
+		q.Del(unsupported)
+	}
+
+	hostLower := strings.ToLower(u.Hostname())
+	isLocalhost := hostLower == "localhost" || hostLower == "127.0.0.1" || hostLower == "::1"
+	if !isLocalhost && q.Get("sslmode") == "" {
+		q.Set("sslmode", "require")
+	}
+
+	if (u.Port() == "6543" || strings.Contains(hostLower, "pooler.supabase.com")) && q.Get("binary_parameters") == "" {
+		q.Set("binary_parameters", "yes")
+	}
+
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 // InitDB initializes PostgreSQL connection to Supabase
 func InitDB(dataSourceName string) (*sql.DB, error) {
-	if dataSourceName == "" {
+	normalized := NormalizePostgresURL(dataSourceName)
+	if normalized == "" {
 		return nil, fmt.Errorf("DATABASE_URL connection string is empty")
 	}
 
-	db, err := sql.Open("postgres", dataSourceName)
+	db, err := sql.Open("postgres", normalized)
 	if err != nil {
 		return nil, fmt.Errorf("error opening database connection: %w", err)
 	}
@@ -29,6 +82,7 @@ func InitDB(dataSourceName string) (*sql.DB, error) {
 
 	// Verify connection
 	if err := db.Ping(); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("error pinging database (check DATABASE_URL / Supabase credentials): %w", err)
 	}
 

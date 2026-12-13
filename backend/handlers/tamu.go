@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"time"
 
-	"wedding-planner-backend/database"
-	"wedding-planner-backend/models"
+	"wedding-planner-backend/backend/database"
+	"wedding-planner-backend/backend/models"
 )
 
 // FetchTamu retrieves guest list filtered by idUser or returns all
