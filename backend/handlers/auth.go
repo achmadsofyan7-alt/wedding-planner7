@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"wedding-planner-backend/database"
-	"wedding-planner-backend/models"
+	"wedding-planner-backend/backend/database"
+	"wedding-planner-backend/backend/models"
 
 	"golang.org/x/crypto/bcrypt"
 )

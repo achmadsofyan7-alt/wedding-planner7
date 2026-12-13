@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"time"
 
-	"wedding-planner-backend/database"
-	"wedding-planner-backend/models"
+	"wedding-planner-backend/backend/database"
+	"wedding-planner-backend/backend/models"
 )
 
 // FetchRencana retrieves plans filtered by user ID or returns all if idUser is 0

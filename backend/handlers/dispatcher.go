@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"wedding-planner-backend/models"
+	"wedding-planner-backend/backend/models"
 )
 
 // Dispatcher handles Google Apps Script-compatible RPC calls (action parameter in JSON body)

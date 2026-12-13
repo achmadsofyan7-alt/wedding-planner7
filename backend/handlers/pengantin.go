@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strconv"
 
-	"wedding-planner-backend/database"
-	"wedding-planner-backend/models"
+	"wedding-planner-backend/backend/database"
+	"wedding-planner-backend/backend/models"
 )
 
 // FetchPengantin retrieves wedding profile by user ID or first profile
