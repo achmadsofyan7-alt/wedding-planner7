@@ -135,7 +135,7 @@ onMounted(() => {
           id="akun-pria"
           type="text"
           class="form-control"
-          placeholder="Contoh: Raihan"
+          placeholder="Contoh: Fuad"
           v-model="profil.calon_pengantin_pria"
         />
       </div>
@@ -148,7 +148,7 @@ onMounted(() => {
           id="akun-wanita"
           type="text"
           class="form-control"
-          placeholder="Contoh: Sarah"
+          placeholder="Contoh: Yuli"
           v-model="profil.calon_pengantin_wanita"
         />
       </div>

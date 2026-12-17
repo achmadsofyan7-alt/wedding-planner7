@@ -88,6 +88,7 @@ func main() {
 
 	// 2. REST Endpoints
 	mux.HandleFunc("/api/auth/login", handlers.HandleLoginREST)
+	mux.HandleFunc("/api/auth/register", handlers.HandleRegisterREST)
 	mux.HandleFunc("/api/rencana", handlers.HandleRencanaREST)
 	mux.HandleFunc("/api/transaksi", handlers.HandleTransaksiREST)
 	mux.HandleFunc("/api/tamu", handlers.HandleTamuREST)

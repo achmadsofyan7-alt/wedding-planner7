@@ -45,6 +45,12 @@ export interface LoginCredentials {
     password: string;
 }
 
+export interface RegisterPayload {
+    name: string;
+    username: string;
+    password: string;
+}
+
 export const authService = {
     async login(credentials: LoginCredentials) {
         const response = await Api.post('', JSON.stringify({
@@ -56,6 +62,25 @@ export const authService = {
         });
 
         if (response.data && response.data.status === 'success') {
+            Cookies.set('token', response.data.token, {
+                expires: 1
+            });
+            Cookies.set('user', JSON.stringify(response.data.user), { expires: 1 });
+        }
+        return response.data;
+    },
+
+    async register(payload: RegisterPayload) {
+        const response = await Api.post('', JSON.stringify({
+            action: 'register',
+            name: payload.name,
+            username: payload.username,
+            password: payload.password
+        }), {
+            headers: jsonPlainHeaders
+        });
+
+        if (response.data && response.data.status === 'success' && response.data.token && response.data.user) {
             Cookies.set('token', response.data.token, {
                 expires: 1
             });
