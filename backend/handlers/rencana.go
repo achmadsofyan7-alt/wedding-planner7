@@ -20,8 +20,9 @@ func FetchRencana(idUser int64) ([]models.Rencana, error) {
 		query := `SELECT id, id_user, tugas_rencana, tgl_deadline, status FROM rencana WHERE id_user = $1 ORDER BY id ASC`
 		rows, err = database.DB.Query(query, idUser)
 	} else {
-		query := `SELECT id, id_user, tugas_rencana, tgl_deadline, status FROM rencana ORDER BY id ASC`
-		rows, err = database.DB.Query(query)
+		/* query := `SELECT id, id_user, tugas_rencana, tgl_deadline, status FROM rencana ORDER BY id ASC`
+		rows, err = database.DB.Query(query) */
+		fmt.Println("rencana tidak ditemukan")
 	}
 
 	if err != nil {
