@@ -84,17 +84,22 @@ func Dispatcher(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		sendAuthSuccess(w, "", user, token)
 
-		SendJSON(w, http.StatusOK, models.APIResponse{
-			Status: "success",
-			Token:  token,
-			User: map[string]interface{}{
-				"id_user":  user.IDUser,
-				"name":     user.Name,
-				"role":     user.Role,
-				"username": user.Username,
-			},
-		})
+	case "register":
+		name, _ := payload["name"].(string)
+		username, _ := payload["username"].(string)
+		password, _ := payload["password"].(string)
+
+		user, token, err := RegisterUser(name, username, password)
+		if err != nil {
+			SendJSON(w, http.StatusOK, models.APIResponse{
+				Status:  "error",
+				Message: err.Error(),
+			})
+			return
+		}
+		sendAuthSuccess(w, "Akun berhasil dibuat", user, token)
 
 	// ================= RENCANA =================
 	case "getRencana":
@@ -355,4 +360,18 @@ func Dispatcher(w http.ResponseWriter, r *http.Request) {
 			Message: fmt.Sprintf("Action '%s' tidak dikenali", action),
 		})
 	}
+}
+
+func sendAuthSuccess(w http.ResponseWriter, message string, user *models.User, token string) {
+	SendJSON(w, http.StatusOK, models.APIResponse{
+		Status:  "success",
+		Message: message,
+		Token:   token,
+		User: map[string]interface{}{
+			"id_user":  user.IDUser,
+			"name":     user.Name,
+			"role":     user.Role,
+			"username": user.Username,
+		},
+	})
 }

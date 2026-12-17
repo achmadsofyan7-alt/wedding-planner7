@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/lib/pq"
 	"wedding-planner-backend/backend/database"
 	"wedding-planner-backend/backend/models"
 
@@ -23,11 +25,46 @@ type LoginRequest struct {
 	Password string `json:"password"`
 }
 
+// RegisterRequest merepresentasikan payload permintaan pendaftaran akun baru dari frontend.
+type RegisterRequest struct {
+	Name     string `json:"name"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
 // ComputeMD5 menghitung hash MD5 32 karakter hexadecimal dari teks input.
 func ComputeMD5(text string) string {
 	hasher := md5.New()
 	hasher.Write([]byte(text))
 	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+// isMD5Hex memeriksa apakah string merupakan hash MD5 32 karakter hex yang valid.
+func isMD5Hex(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizePasswordHash memastikan password tersimpan dalam format MD5 32 karakter hex huruf kecil.
+func normalizePasswordHash(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if isMD5Hex(clean) {
+		return strings.ToLower(clean)
+	}
+	return ComputeMD5(clean)
+}
+
+func buildSessionToken(username string) string {
+	tokenRaw := fmt.Sprintf("%s:%d", username, time.Now().UnixMilli())
+	return base64.StdEncoding.EncodeToString([]byte(tokenRaw))
 }
 
 // verifyPassword menguji keabsahan password input terhadap hash atau password yang tersimpan di database.
@@ -96,11 +133,59 @@ func Authenticate(username, password string) (*models.User, string, error) {
 		return nil, "", fmt.Errorf("Username atau Password salah!")
 	}
 
-	// Generate simple base64 token yang kompatibel dengan sesi frontend
-	tokenRaw := fmt.Sprintf("%s:%d", user.Username, time.Now().UnixMilli())
-	token := base64.StdEncoding.EncodeToString([]byte(tokenRaw))
+	return &user, buildSessionToken(user.Username), nil
+}
 
-	return &user, token, nil
+// RegisterUser mendaftarkan pengguna baru ke tabel users dan menerbitkan token sesi.
+func RegisterUser(name, username, password string) (*models.User, string, error) {
+	cleanName := strings.TrimSpace(name)
+	cleanUsername := strings.TrimSpace(username)
+	cleanPassword := strings.TrimSpace(password)
+
+	if cleanName == "" || cleanUsername == "" || cleanPassword == "" {
+		return nil, "", fmt.Errorf("nama, username, dan password wajib diisi")
+	}
+	if len(cleanUsername) < 3 {
+		return nil, "", fmt.Errorf("username minimal 3 karakter")
+	}
+	if strings.ContainsAny(cleanUsername, " \t\n\r") {
+		return nil, "", fmt.Errorf("username tidak boleh mengandung spasi")
+	}
+	if database.DB == nil {
+		return nil, "", fmt.Errorf("database belum terhubung")
+	}
+
+	var exists int
+	checkErr := database.DB.QueryRow(`SELECT 1 FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1`, cleanUsername).Scan(&exists)
+	if checkErr == nil {
+		return nil, "", fmt.Errorf("Username sudah digunakan, silakan pilih username lain.")
+	}
+	if checkErr != sql.ErrNoRows {
+		return nil, "", fmt.Errorf("gagal memeriksa ketersediaan username: %w", checkErr)
+	}
+
+	hashedPassword := normalizePasswordHash(cleanPassword)
+	var user models.User
+	insertQuery := `
+		INSERT INTO users (username, password, name, role)
+		VALUES ($1, $2, $3, $4)
+		RETURNING id_user, username, name, role
+	`
+	err := database.DB.QueryRow(insertQuery, cleanUsername, hashedPassword, cleanName, "Calon Pengantin").Scan(
+		&user.IDUser,
+		(*NullStr)(&user.Username),
+		(*NullStr)(&user.Name),
+		(*NullStr)(&user.Role),
+	)
+	if err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
+			return nil, "", fmt.Errorf("Username sudah digunakan, silakan pilih username lain.")
+		}
+		return nil, "", fmt.Errorf("gagal membuat akun baru: %w", err)
+	}
+
+	return &user, buildSessionToken(user.Username), nil
 }
 
 // HandleLoginREST menangani REST endpoint POST /api/auth/login.
@@ -135,5 +220,41 @@ func HandleLoginREST(w http.ResponseWriter, r *http.Request) {
 		Status: "success",
 		Token:  token,
 		User:   user,
+	})
+}
+
+// HandleRegisterREST menangani REST endpoint POST /api/auth/register.
+func HandleRegisterREST(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		SendJSON(w, http.StatusMethodNotAllowed, models.APIResponse{
+			Status:  "error",
+			Message: "Method not allowed",
+		})
+		return
+	}
+
+	var req RegisterRequest
+	if err := ParseJSON(r, &req); err != nil {
+		SendJSON(w, http.StatusBadRequest, models.APIResponse{
+			Status:  "error",
+			Message: "Format payload request register tidak valid: " + err.Error(),
+		})
+		return
+	}
+
+	user, token, err := RegisterUser(req.Name, req.Username, req.Password)
+	if err != nil {
+		SendJSON(w, http.StatusOK, models.APIResponse{
+			Status:  "error",
+			Message: err.Error(),
+		})
+		return
+	}
+
+	SendJSON(w, http.StatusOK, models.APIResponse{
+		Status:  "success",
+		Message: "Akun berhasil dibuat",
+		Token:   token,
+		User:    user,
 	})
 }

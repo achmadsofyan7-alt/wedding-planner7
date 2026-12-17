@@ -94,6 +94,11 @@ const handleLogin = async () => {
             {{ loading ? 'Memproses...' : 'Login' }}
           </button>
         </form>
+
+        <p class="text-center text-secondary small mt-3 mb-0">
+          Belum punya akun?
+          <router-link to="/register" class="fw-semibold">Daftar sekarang</router-link>
+        </p>
       </div>
     </div>
   </main>
