@@ -258,6 +258,26 @@ textarea:focus-visible,
   border: 1px solid transparent;
 }
 
+.card-bg-primary {
+  background-color: #e7d9ff;
+  color: #f3effe;
+}
+
+.card-bg-success {
+  background-color: #d7ffec;
+  color: #f3effe;
+}
+
+.card-bg-warning {
+  background-color: #fff5cc6e;
+  color: #f3effe;
+}
+
+.card-bg-info {
+  background-color: #85ceff40;
+  color: #f3effe;
+}
+
 .shadcn-badge-primary {
   background-color: #f3effe;
   color: #5b21b6;
@@ -316,7 +336,7 @@ textarea:focus-visible,
   vertical-align: middle;
 }
 
-.table-shadcn.table-hover > tbody > tr:hover > * {
+.table-shadcn.table-hover>tbody>tr:hover>* {
   --bs-table-hover-bg: #f8f6fe;
 }
 
@@ -370,11 +390,17 @@ textarea:focus-visible,
 }
 
 @keyframes shadcn-spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  from {
+    transform: rotate(0deg);
+  }
+
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
+
   *,
   *::before,
   *::after {

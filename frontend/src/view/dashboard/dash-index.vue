@@ -179,28 +179,32 @@ const ringkasan = computed(() => [
     nilai: sisaHariLabel.value,
     subtext: sisaHariSubtext.value,
     icon: 'bi bi-calendar2-heart-fill',
-    badgeClass: 'shadcn-badge-primary'
+    badgeClass: 'shadcn-badge-primary',
+    bg: 'card-bg-primary'
   },
   {
     label: 'Progress',
     nilai: progresRencana.value,
     subtext: progresSubtext.value,
     icon: 'bi bi-check2-circle',
-    badgeClass: 'shadcn-badge-success'
+    badgeClass: 'shadcn-badge-success',
+    bg: 'card-bg-success'
   },
   {
     label: 'Tabungan',
     nilai: isLoadingTransaksi.value ? 'Memuat...' : formatRupiah(totalSaldo.value),
     subtext: isLoadingTransaksi.value ? 'Mengambil ringkasan' : `Debit ${formatRupiah(totalDebit.value)} | Kredit ${formatRupiah(totalKredit.value)}`,
     icon: 'bi bi-wallet2',
-    badgeClass: 'shadcn-badge-warning'
+    badgeClass: 'shadcn-badge-warning',
+    bg: 'card-bg-warning'
   },
   {
     label: 'Tamu',
     nilai: isLoadingTamu.value ? 'Memuat...' : `${jumlahTamu.value} Orang`,
     subtext: isLoadingTamu.value ? 'Mengambil data RSVP' : `${jumlahTamuHadir.value} sudah konfirmasi hadir`,
     icon: 'bi bi-people-fill',
-    badgeClass: 'shadcn-badge-info'
+    badgeClass: 'shadcn-badge-info',
+    bg: 'card-bg-info'
   }
 ]);
 
@@ -321,7 +325,7 @@ onMounted(async () => {
 
     <section class="row g-2 g-sm-3 stat-grid" aria-label="Ringkasan Statistik">
       <div v-for="(item, idx) in ringkasan" :key="idx" class="col-6 col-xl-3">
-        <div class="shadcn-card p-3 p-sm-4 h-100 stat-card">
+        <div :class="item.bg" class="shadcn-card p-3 p-sm-4 h-100 stat-card ">
           <div class="d-flex align-items-start justify-content-between mb-2 gap-2">
             <div class="overflow-hidden flex-grow-1" style="min-width: 0;">
               <small class="text-secondary d-block fw-semibold text-truncate stat-label">{{ item.label }}</small>
@@ -558,10 +562,14 @@ onMounted(async () => {
 }
 
 .dash-trx-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 36px;
   height: 36px;
   padding: 0;
-  justify-content: center;
+  border-radius: 50%;
+  border: 1px solid transparent;
   font-size: 1rem;
 }
 
