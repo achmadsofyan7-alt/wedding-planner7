@@ -69,6 +69,10 @@ func Dispatcher(w http.ResponseWriter, r *http.Request) {
 	}
 
 	action, _ := payload["action"].(string)
+	if IsSavingsAction(action) {
+		HandleSavingsAction(w, action, payload)
+		return
+	}
 
 	switch action {
 	// ================= AUTH =================
@@ -341,8 +345,8 @@ func Dispatcher(w http.ResponseWriter, r *http.Request) {
 			IDUser:               idUser,
 			CalonPengantinPria:   strings.TrimSpace(pria),
 			CalonPengantinWanita: strings.TrimSpace(wanita),
-			TanggalPernikahan:   strings.TrimSpace(tgl),
-			Lokasi:              strings.TrimSpace(lokasi),
+			TanggalPernikahan:    strings.TrimSpace(tgl),
+			Lokasi:               strings.TrimSpace(lokasi),
 		}
 		if err := SavePengantin(&item); err != nil {
 			SendJSON(w, http.StatusOK, models.APIResponse{Status: "error", Message: err.Error()})

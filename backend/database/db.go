@@ -1,15 +1,17 @@
 package database
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"strings"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 var DB *sql.DB
@@ -54,6 +56,9 @@ func NormalizePostgresURL(raw string) string {
 	if !isLocalhost && q.Get("sslmode") == "" {
 		q.Set("sslmode", "require")
 	}
+	if !isLocalhost && q.Get("connect_timeout") == "" {
+		q.Set("connect_timeout", "10")
+	}
 
 	if (u.Port() == "6543" || strings.Contains(hostLower, "pooler.supabase.com")) && q.Get("binary_parameters") == "" {
 		q.Set("binary_parameters", "yes")
@@ -70,20 +75,36 @@ func InitDB(dataSourceName string) (*sql.DB, error) {
 		return nil, fmt.Errorf("DATABASE_URL connection string is empty")
 	}
 
-	db, err := sql.Open("postgres", normalized)
+	connector, err := pq.NewConnector(normalized)
 	if err != nil {
-		return nil, fmt.Errorf("error opening database connection: %w", err)
+		return nil, fmt.Errorf("error creating database connector: %w", err)
 	}
+	connector.Dialer(&resilientDialer{primary: net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}})
+	db := sql.OpenDB(connector)
 
 	// Supabase recommends connection pooling settings for serverless / cloud apps
 	db.SetMaxOpenConns(25)
 	db.SetMaxIdleConns(5)
-	db.SetConnMaxLifetime(5 * time.Minute)
+	db.SetConnMaxLifetime(30 * time.Minute)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 
-	// Verify connection
-	if err := db.Ping(); err != nil {
+	// Verify connection (with retry for transient mobile DNS/network failures)
+	var pingErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		pingCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		pingErr = db.PingContext(pingCtx)
+		cancel()
+		if pingErr == nil {
+			break
+		}
+		if attempt < 3 {
+			log.Printf("⚠️  Database ping attempt %d failed: %v (retrying...)", attempt, pingErr)
+			time.Sleep(time.Duration(attempt) * 2 * time.Second)
+		}
+	}
+	if pingErr != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("error pinging database (check DATABASE_URL / Supabase credentials): %w", err)
+		return nil, fmt.Errorf("error pinging database (check DATABASE_URL / Supabase credentials): %w", pingErr)
 	}
 
 	DB = db
@@ -132,6 +153,120 @@ func AutoMigrate(db *sql.DB) error {
 			kredit_debit NUMERIC(15, 2) NOT NULL DEFAULT 0,
 			created_at TIMESTAMPTZ DEFAULT NOW()
 		);`,
+		`ALTER TABLE transaksi ADD COLUMN IF NOT EXISTS owner VARCHAR(20) NOT NULL DEFAULT 'vian';`,
+		`ALTER TABLE transaksi ADD COLUMN IF NOT EXISTS category_scope VARCHAR(30) NOT NULL DEFAULT 'umum';`,
+		`UPDATE transaksi SET category_scope = 'luar_target' WHERE kredit_debit < 0 AND category_scope = 'umum';`,
+		`CREATE TABLE IF NOT EXISTS savings_targets (
+			id BIGSERIAL PRIMARY KEY,
+			name VARCHAR(100) NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			is_default BOOLEAN NOT NULL DEFAULT FALSE,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_savings_targets_name_lower ON savings_targets (LOWER(name));`,
+		`CREATE TABLE IF NOT EXISTS savings_target_items (
+			id BIGSERIAL PRIMARY KEY,
+			target_id BIGINT NOT NULL REFERENCES savings_targets(id) ON DELETE RESTRICT,
+			name VARCHAR(120) NOT NULL,
+			target_vian BIGINT NOT NULL DEFAULT 0 CHECK (target_vian >= 0),
+			target_vio BIGINT NOT NULL DEFAULT 0 CHECK (target_vio >= 0),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_savings_target_items_target ON savings_target_items(target_id);`,
+		`CREATE TABLE IF NOT EXISTS savings_item_contributions (
+			id BIGSERIAL PRIMARY KEY,
+			item_id BIGINT NOT NULL REFERENCES savings_target_items(id) ON DELETE RESTRICT,
+			owner VARCHAR(10) NOT NULL CHECK (owner IN ('vian', 'vio')),
+			amount BIGINT NOT NULL CHECK (amount > 0),
+			date DATE NOT NULL,
+			note TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_savings_contributions_item ON savings_item_contributions(item_id);`,
+		`ALTER TABLE savings_targets ADD COLUMN IF NOT EXISTS id_user BIGINT REFERENCES users(id_user) ON DELETE CASCADE;`,
+		`UPDATE savings_targets SET id_user = (SELECT MIN(id_user) FROM users) WHERE id_user IS NULL;`,
+		`DROP INDEX IF EXISTS idx_savings_targets_name_lower;`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_savings_targets_user_name_lower ON savings_targets (id_user, LOWER(name));`,
+		`CREATE INDEX IF NOT EXISTS idx_savings_targets_user ON savings_targets(id_user);`,
+		`CREATE TABLE IF NOT EXISTS budget_sub_events (
+			id BIGSERIAL PRIMARY KEY,
+			target_id BIGINT NOT NULL REFERENCES savings_targets(id) ON DELETE RESTRICT,
+			name VARCHAR(100) NOT NULL,
+			sort_order INT NOT NULL DEFAULT 0,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_budget_sub_events_target ON budget_sub_events(target_id);`,
+		`CREATE TABLE IF NOT EXISTS budget_groups (
+			id BIGSERIAL PRIMARY KEY,
+			sub_event_id BIGINT NOT NULL REFERENCES budget_sub_events(id) ON DELETE RESTRICT,
+			name VARCHAR(120) NOT NULL,
+			sort_order INT NOT NULL DEFAULT 0,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_budget_groups_sub_event ON budget_groups(sub_event_id);`,
+		`CREATE TABLE IF NOT EXISTS budget_items (
+			id BIGSERIAL PRIMARY KEY,
+			group_id BIGINT NOT NULL REFERENCES budget_groups(id) ON DELETE RESTRICT,
+			name VARCHAR(150) NOT NULL,
+			total_price BIGINT NOT NULL DEFAULT 0 CHECK (total_price >= 0),
+			notes TEXT NOT NULL DEFAULT '',
+			sort_order INT NOT NULL DEFAULT 0,
+			legacy_item_id BIGINT UNIQUE,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_budget_items_group ON budget_items(group_id);`,
+		`CREATE TABLE IF NOT EXISTS budget_item_payments (
+			id BIGSERIAL PRIMARY KEY,
+			item_id BIGINT NOT NULL REFERENCES budget_items(id) ON DELETE RESTRICT,
+			owner VARCHAR(10) NOT NULL CHECK (owner IN ('vian', 'vio')),
+			amount BIGINT NOT NULL CHECK (amount > 0),
+			payment_date DATE NOT NULL,
+			note TEXT NOT NULL DEFAULT '',
+			linked_transaction_id BIGINT REFERENCES transaksi(id_transaksi) ON DELETE SET NULL,
+			legacy_contribution_id BIGINT UNIQUE,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_budget_item_payments_item ON budget_item_payments(item_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_budget_item_payments_linked_tx ON budget_item_payments(linked_transaction_id);`,
+		`CREATE TABLE IF NOT EXISTS budget_seed_state (
+			id_user BIGINT PRIMARY KEY REFERENCES users(id_user) ON DELETE CASCADE,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);`,
+		`INSERT INTO budget_sub_events (target_id, name, sort_order)
+		 SELECT t.id, 'Acara Utama', 0 FROM savings_targets t
+		 WHERE NOT EXISTS (SELECT 1 FROM budget_sub_events se WHERE se.target_id = t.id);`,
+		`INSERT INTO budget_sub_events (target_id, name, sort_order)
+		 SELECT t.id, 'Kunjungan Balik', 1 FROM savings_targets t
+		 WHERE LOWER(t.name) = 'lamaran' AND NOT EXISTS (SELECT 1 FROM budget_sub_events se WHERE se.target_id = t.id AND LOWER(se.name) = 'kunjungan balik');`,
+		`INSERT INTO budget_groups (sub_event_id, name, sort_order)
+		 SELECT se.id, g.name, g.ord FROM budget_sub_events se
+		 JOIN savings_targets t ON t.id = se.target_id
+		 CROSS JOIN (VALUES ('VENUE', 0), ('SESERAHAN DAN HANTARAN', 1), ('MAKE UP', 2), ('OUTFIT', 3), ('TRANSPORTASI', 4)) AS g(name, ord)
+		 WHERE LOWER(t.name) = 'lamaran' AND LOWER(se.name) = 'acara utama'
+		   AND NOT EXISTS (SELECT 1 FROM budget_groups bg WHERE bg.sub_event_id = se.id);`,
+		`INSERT INTO budget_groups (sub_event_id, name, sort_order)
+		 SELECT se.id, 'UMUM', 0 FROM budget_sub_events se
+		 WHERE LOWER(se.name) = 'acara utama'
+		   AND NOT EXISTS (SELECT 1 FROM budget_groups bg WHERE bg.sub_event_id = se.id);`,
+		`INSERT INTO budget_items (group_id, name, total_price, sort_order, legacy_item_id)
+		 SELECT g.id, i.name, i.target_vian + i.target_vio, 0, i.id
+		 FROM savings_target_items i
+		 JOIN LATERAL (SELECT se.id FROM budget_sub_events se WHERE se.target_id = i.target_id AND LOWER(se.name) = 'acara utama' ORDER BY se.id LIMIT 1) se ON true
+		 JOIN LATERAL (SELECT bg.id FROM budget_groups bg WHERE bg.sub_event_id = se.id ORDER BY bg.sort_order, bg.id LIMIT 1) g ON true
+		 WHERE NOT EXISTS (SELECT 1 FROM budget_items bi WHERE bi.legacy_item_id = i.id);`,
+		`INSERT INTO budget_item_payments (item_id, owner, amount, payment_date, note, legacy_contribution_id)
+		 SELECT bi.id, c.owner, c.amount, c.date, c.note, c.id
+		 FROM savings_item_contributions c JOIN budget_items bi ON bi.legacy_item_id = c.item_id
+		 WHERE NOT EXISTS (SELECT 1 FROM budget_item_payments p WHERE p.legacy_contribution_id = c.id);`,
+		`UPDATE transaksi AS trx SET category_scope = 'target:' || target.id::text
+		 FROM savings_targets AS target
+		 WHERE LOWER(trx.kategori) = LOWER(target.name) AND trx.category_scope = 'umum' AND trx.id_user = target.id_user;`,
 		`CREATE TABLE IF NOT EXISTS rencana (
 			id BIGINT PRIMARY KEY,
 			id_user BIGINT REFERENCES users(id_user) ON DELETE CASCADE,

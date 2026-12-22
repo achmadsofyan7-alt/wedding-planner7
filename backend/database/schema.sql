@@ -53,8 +53,112 @@ CREATE TABLE IF NOT EXISTS transaksi (
     keterangan TEXT NOT NULL,
     kategori VARCHAR(100) DEFAULT '',
     kredit_debit NUMERIC(15, 2) NOT NULL DEFAULT 0,
+    owner VARCHAR(20) NOT NULL DEFAULT 'vian',
+    category_scope VARCHAR(30) NOT NULL DEFAULT 'umum',
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE transaksi ADD COLUMN IF NOT EXISTS owner VARCHAR(20) NOT NULL DEFAULT 'vian';
+ALTER TABLE transaksi ADD COLUMN IF NOT EXISTS category_scope VARCHAR(30) NOT NULL DEFAULT 'umum';
+UPDATE transaksi SET category_scope = 'luar_target' WHERE kredit_debit < 0 AND category_scope = 'umum';
+
+CREATE TABLE IF NOT EXISTS savings_targets (
+    id BIGSERIAL PRIMARY KEY,
+    id_user BIGINT REFERENCES users(id_user) ON DELETE CASCADE,
+    name VARCHAR(100) NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    is_default BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE savings_targets ADD COLUMN IF NOT EXISTS id_user BIGINT REFERENCES users(id_user) ON DELETE CASCADE;
+UPDATE savings_targets SET id_user = (SELECT MIN(id_user) FROM users) WHERE id_user IS NULL;
+DROP INDEX IF EXISTS idx_savings_targets_name_lower;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_savings_targets_user_name_lower ON savings_targets (id_user, LOWER(name));
+
+CREATE TABLE IF NOT EXISTS savings_target_items (
+    id BIGSERIAL PRIMARY KEY,
+    target_id BIGINT NOT NULL REFERENCES savings_targets(id) ON DELETE RESTRICT,
+    name VARCHAR(120) NOT NULL,
+    target_vian BIGINT NOT NULL DEFAULT 0 CHECK (target_vian >= 0),
+    target_vio BIGINT NOT NULL DEFAULT 0 CHECK (target_vio >= 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_savings_target_items_target ON savings_target_items(target_id);
+
+CREATE TABLE IF NOT EXISTS savings_item_contributions (
+    id BIGSERIAL PRIMARY KEY,
+    item_id BIGINT NOT NULL REFERENCES savings_target_items(id) ON DELETE RESTRICT,
+    owner VARCHAR(10) NOT NULL CHECK (owner IN ('vian', 'vio')),
+    amount BIGINT NOT NULL CHECK (amount > 0),
+    date DATE NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_savings_contributions_item ON savings_item_contributions(item_id);
+
+-- Level 2: Sub-Acara di dalam Event / Target Utama
+CREATE TABLE IF NOT EXISTS budget_sub_events (
+    id BIGSERIAL PRIMARY KEY,
+    target_id BIGINT NOT NULL REFERENCES savings_targets(id) ON DELETE RESTRICT,
+    name VARCHAR(100) NOT NULL,
+    sort_order INT NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_budget_sub_events_target ON budget_sub_events(target_id);
+
+-- Level 3: Grup Kategori di dalam Sub-Acara
+CREATE TABLE IF NOT EXISTS budget_groups (
+    id BIGSERIAL PRIMARY KEY,
+    sub_event_id BIGINT NOT NULL REFERENCES budget_sub_events(id) ON DELETE RESTRICT,
+    name VARCHAR(120) NOT NULL,
+    sort_order INT NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_budget_groups_sub_event ON budget_groups(sub_event_id);
+
+-- Level 4: Item Anggaran
+CREATE TABLE IF NOT EXISTS budget_items (
+    id BIGSERIAL PRIMARY KEY,
+    group_id BIGINT NOT NULL REFERENCES budget_groups(id) ON DELETE RESTRICT,
+    name VARCHAR(150) NOT NULL,
+    total_price BIGINT NOT NULL DEFAULT 0 CHECK (total_price >= 0),
+    notes TEXT NOT NULL DEFAULT '',
+    sort_order INT NOT NULL DEFAULT 0,
+    legacy_item_id BIGINT UNIQUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_budget_items_group ON budget_items(group_id);
+
+-- Riwayat Pembayaran Aktual per Item (multi-pembayaran + link atomik ke transaksi)
+CREATE TABLE IF NOT EXISTS budget_item_payments (
+    id BIGSERIAL PRIMARY KEY,
+    item_id BIGINT NOT NULL REFERENCES budget_items(id) ON DELETE RESTRICT,
+    owner VARCHAR(10) NOT NULL CHECK (owner IN ('vian', 'vio')),
+    amount BIGINT NOT NULL CHECK (amount > 0),
+    payment_date DATE NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    linked_transaction_id BIGINT REFERENCES transaksi(id_transaksi) ON DELETE SET NULL,
+    legacy_contribution_id BIGINT UNIQUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_budget_item_payments_item ON budget_item_payments(item_id);
+CREATE INDEX IF NOT EXISTS idx_budget_item_payments_linked_tx ON budget_item_payments(linked_transaction_id);
+
+-- Penanda seed default budget per user (agar default tidak muncul kembali setelah dihapus user)
+CREATE TABLE IF NOT EXISTS budget_seed_state (
+    id_user BIGINT PRIMARY KEY REFERENCES users(id_user) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+UPDATE transaksi AS trx SET category_scope = 'target:' || target.id::text
+FROM savings_targets AS target
+WHERE LOWER(trx.kategori) = LOWER(target.name) AND trx.category_scope = 'umum' AND trx.id_user = target.id_user;
 
 -- 5. TABEL RENCANA (Sesuai Sheet Rencana)
 -- Kolom: id, TugasRencana, tgl_deadline, status, id_user
