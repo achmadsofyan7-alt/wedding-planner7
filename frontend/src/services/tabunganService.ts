@@ -12,6 +12,7 @@ export interface SavingsTransaction {
   Kredit_Debit: number;
   owner: SavingsOwner;
   category_scope: string;
+  target_id: number;
 }
 
 export interface SavingsItem {
@@ -55,6 +56,15 @@ export interface SavingsSummary {
   persentase_tercapai: number;
   sisa_kebutuhan: number;
   total_actual_budget?: number;
+  target_id?: number | null;
+  by_target?: TargetSavingsSummary[];
+}
+
+export interface TargetSavingsSummary extends SavingsSummary {
+  target_id: number;
+  name: string;
+  description?: string;
+  is_default?: boolean;
 }
 
 export type BudgetStatus = 'self_free' | 'paid' | 'dp' | 'unpaid';
@@ -242,6 +252,29 @@ function emptyLocal(): LocalSavings {
   return data;
 }
 
+function fallbackTargetId(data: LocalSavings) {
+  const fallback = data.targets.find((target) => target.name.trim().toLowerCase() === 'lamaran') || data.targets[0];
+  return fallback?.id ?? 1;
+}
+
+function normalizeLocalTargets(data: LocalSavings) {
+  let changed = false;
+  const fallback = fallbackTargetId(data);
+  data.transactions = (data.transactions || []).map((transaction) => {
+    const numeric = Number(transaction.target_id);
+    if (!Number.isInteger(numeric) || numeric <= 0 || !data.targets.some((target) => target.id === numeric)) {
+      changed = true;
+      return { ...transaction, target_id: fallback };
+    }
+    if (numeric !== transaction.target_id) {
+      changed = true;
+      return { ...transaction, target_id: numeric };
+    }
+    return transaction;
+  });
+  return changed;
+}
+
 function readLocal(): LocalSavings {
   const key = `${LOCAL_KEY}:${currentUserId()}`;
   try {
@@ -255,7 +288,12 @@ function readLocal(): LocalSavings {
       contributions: data.contributions ?? [],
       transactions: data.transactions ?? [],
     };
-    if (!merged.budgetEvents) merged.budgetEvents = migrateBudget(merged);
+    let changed = false;
+    if (!merged.budgetEvents) {
+      merged.budgetEvents = migrateBudget(merged);
+      changed = true;
+    }
+    if (normalizeLocalTargets(merged) || changed) writeLocal(merged);
     return merged;
   } catch {
     return emptyLocal();
@@ -343,7 +381,15 @@ async function request<T>(action: string, payload: Record<string, unknown> = {},
   }
 }
 
-function getSummary(data: LocalSavings): SavingsSummary {
+function scopeTargetId(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim().toLowerCase();
+  if (!text || text === 'all' || text === 'null') return null;
+  const id = Number(text);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+function computeSummary(data: LocalSavings, targetId: number | null): SavingsSummary {
   const summary: SavingsSummary = {
     vian: { masuk: 0, keluar: 0, saldo: 0 },
     vio: { masuk: 0, keluar: 0, saldo: 0 },
@@ -356,7 +402,10 @@ function getSummary(data: LocalSavings): SavingsSummary {
     sisa_kebutuhan: 0,
     total_actual_budget: 0,
   };
-  for (const transaction of data.transactions) {
+  const transactions = targetId === null
+    ? data.transactions
+    : data.transactions.filter((transaction) => Number(transaction.target_id) === targetId);
+  for (const transaction of transactions) {
     const amount = Math.abs(Number(transaction.Kredit_Debit) || 0);
     if (transaction.Kredit_Debit >= 0) {
       summary.total_masuk += amount;
@@ -376,7 +425,7 @@ function getSummary(data: LocalSavings): SavingsSummary {
   summary.total_saldo_gabungan = summary.vian.saldo + summary.vio.saldo;
   if (!data.budgetEvents) data.budgetEvents = migrateBudget(data);
   refreshBudget(data);
-  const events = data.budgetEvents || [];
+  const events = (data.budgetEvents || []).filter((event) => targetId === null || event.id === targetId);
   summary.total_target = events.reduce((total, event) => total + event.total_price, 0);
   const totalActualBudget = events.reduce((total, event) => total + event.actual_total, 0);
   summary.total_actual_budget = totalActualBudget;
@@ -385,6 +434,23 @@ function getSummary(data: LocalSavings): SavingsSummary {
     ? Math.min(100, Math.max(0, Math.round((summary.total_terkumpul / summary.total_target) * 100)))
     : 0;
   summary.sisa_kebutuhan = Math.max(0, summary.total_target - summary.total_terkumpul);
+  return summary;
+}
+
+function getLocalSummary(data: LocalSavings, value: unknown): SavingsSummary {
+  const targetId = scopeTargetId(value);
+  if (targetId !== null && !data.targets.some((target) => target.id === targetId)) {
+    throw new Error('Target tabungan tidak ditemukan.');
+  }
+  const summary = computeSummary(data, targetId);
+  summary.target_id = targetId;
+  summary.by_target = data.targets.map((target) => ({
+    ...computeSummary(data, target.id),
+    target_id: target.id,
+    name: target.name,
+    description: target.description,
+    is_default: target.is_default,
+  }));
   return summary;
 }
 
@@ -464,7 +530,10 @@ function validDate(value: string) {
 }
 
 export const tabunganService = {
-  getSummary: () => request<SavingsSummary>('get_savings_summary', {}, () => getSummary(readLocal())),
+  getSummary: (targetId?: number | string | null) => {
+    const scope = scopeTargetId(targetId);
+    return request<SavingsSummary>('get_savings_summary', scope ? { target_id: scope } : {}, () => getLocalSummary(readLocal(), scope));
+  },
 
   async getTargets() {
     return request<SavingsTarget[]>('list_targets', {}, () => {
@@ -491,15 +560,18 @@ export const tabunganService = {
         const date = item.tanggal;
         const categoryMatch = !filters.category || filters.category === 'all'
           || (filters.category === 'budget_payment' ? item.category_scope === 'budget_payment' : item.Kategori === filters.category);
+        const targetMatch = !filters.target_id || filters.target_id === 'all'
+          || String(item.target_id) === String(filters.target_id);
         return (!filters.startDate || date >= filters.startDate)
           && (!filters.endDate || date <= filters.endDate)
           && (!filters.owner || filters.owner === 'all' || item.owner === filters.owner)
           && (!filters.type || filters.type === 'all' || (filters.type === 'masuk' ? item.Kredit_Debit > 0 : item.Kredit_Debit < 0))
           && categoryMatch
+          && targetMatch
           && (!filters.search || item.Keterangan.toLowerCase().includes(filters.search.toLowerCase()));
       }).sort((a, b) => b.tanggal.localeCompare(a.tanggal) || Number(b.id_transaksi) - Number(a.id_transaksi));
     });
-    return items.map((item) => ({ ...item, id_transaksi: String(item.id_transaksi), Kredit_Debit: Number(item.Kredit_Debit) }));
+    return items.map((item) => ({ ...item, id_transaksi: String(item.id_transaksi), Kredit_Debit: Number(item.Kredit_Debit), target_id: Number(item.target_id) }));
   },
 
   saveTransaction: (payload: Partial<SavingsTransaction> & { type: SavingsType; amount: number; owner: SavingsOwner; category_scope?: string }) => {
@@ -507,9 +579,12 @@ export const tabunganService = {
     if (!payload.Keterangan?.trim() || !validDate(payload.tanggal || '')) throw new Error('Isi keterangan dan tanggal yang valid.');
     if (!['vian', 'vio', 'split_50_50'].includes(payload.owner) || (payload.type === 'masuk' && payload.owner === 'split_50_50')) throw new Error('Pemilik transaksi tidak valid.');
     if (!['masuk', 'keluar'].includes(payload.type)) throw new Error('Tipe transaksi tidak valid.');
+    const targetId = Number(payload.target_id);
+    if (!Number.isInteger(targetId) || targetId <= 0) throw new Error('Target tabungan wajib dipilih.');
     const update = Boolean(payload.id_transaksi);
-    return request<SavingsTransaction>(update ? 'update_savings_transaction' : 'create_savings_transaction', payload as Record<string, unknown>, () => {
+    return request<SavingsTransaction>(update ? 'update_savings_transaction' : 'create_savings_transaction', { ...payload, target_id: targetId } as Record<string, unknown>, () => {
       const data = readLocal();
+      if (!data.targets.some((target) => target.id === targetId)) throw new Error('Target tabungan tidak ditemukan.');
       if (update) {
         const existing = data.transactions.find((row) => row.id_transaksi === payload.id_transaksi);
         if (existing?.category_scope === 'budget_payment') {
@@ -520,10 +595,11 @@ export const tabunganService = {
         id_transaksi: payload.id_transaksi || nextTransactionId(data.transactions),
         tanggal: payload.tanggal || new Date().toISOString().slice(0, 10),
         Keterangan: (payload.Keterangan || '').trim(),
-        Kategori: payload.type === 'masuk' ? 'Umum' : payload.Kategori || 'Luar Target',
+        Kategori: payload.type === 'masuk' ? 'Umum' : 'Luar Target',
         Kredit_Debit: payload.type === 'masuk' ? payload.amount : -payload.amount,
         owner: payload.owner,
-        category_scope: payload.category_scope || (payload.type === 'masuk' ? 'umum' : 'luar_target'),
+        category_scope: payload.type === 'masuk' ? 'umum' : 'luar_target',
+        target_id: targetId,
         id_user: currentUserId(),
       };
       data.transactions = update
@@ -549,10 +625,15 @@ export const tabunganService = {
         if (!event) throw new Error('Event tidak ditemukan.');
         event.name = name;
         event.description = (payload.description || '').trim();
+        const target = data.targets.find((row) => row.id === payload.id);
+        if (target) {
+          target.name = name;
+          target.description = (payload.description || '').trim();
+        }
         writeLocal(data);
         return event;
       }
-      const eventId = localId(events);
+      const eventId = localId([...events, ...data.targets]);
       const subId = localId(events.flatMap((row) => row.sub_events));
       const event: BudgetEvent = {
         id: eventId,
@@ -576,6 +657,14 @@ export const tabunganService = {
         item_count: 0,
       };
       events.push(event);
+      data.targets.push({
+        id: eventId,
+        name,
+        description: (payload.description || '').trim(),
+        is_default: false,
+        target_total: 0,
+        items: [],
+      });
       writeLocal(data);
       return event;
     },
@@ -586,7 +675,12 @@ export const tabunganService = {
     const event = data.budgetEvents?.find((row) => row.id === id);
     if (!event) throw new Error('Event tidak ditemukan.');
     if (event.sub_events.length > 0) throw new Error('Event tidak dapat dihapus karena masih memiliki sub-acara.');
+    if (data.transactions.some((row) => Number(row.target_id) === id)
+      || data.targets.some((target) => target.id === id && target.items.length > 0)) {
+      throw new Error('Event tidak dapat dihapus karena masih memiliki pos atau transaksi terkait.');
+    }
     data.budgetEvents = (data.budgetEvents || []).filter((row) => row.id !== id);
+    data.targets = data.targets.filter((row) => row.id !== id);
     writeLocal(data);
     return true;
   }),
@@ -787,6 +881,7 @@ export const tabunganService = {
           linked.Kredit_Debit = -payment.amount;
           linked.owner = payment.owner;
           linked.category_scope = 'budget_payment';
+          linked.target_id = event.id;
         } else {
           const txId = nextTransactionId(data.transactions);
           payment.linked_transaction_id = txId;
@@ -799,6 +894,7 @@ export const tabunganService = {
             Kredit_Debit: -payment.amount,
             owner: payment.owner,
             category_scope: 'budget_payment',
+            target_id: event.id,
           });
         }
         item.payments.sort((a, b) => b.payment_date.localeCompare(a.payment_date) || b.id - a.id);
@@ -830,6 +926,7 @@ export const tabunganService = {
         Kredit_Debit: -payment.amount,
         owner: payment.owner,
         category_scope: 'budget_payment',
+        target_id: found.event.id,
       });
       refreshBudget(data);
       writeLocal(data);
@@ -881,10 +978,15 @@ export const tabunganService = {
   deleteTarget: (id: number) => request<boolean>('delete_target', { id }, () => {
     const data = readLocal();
     const target = data.targets.find((row) => row.id === id);
-    if (target?.items.length || data.contributions.some((row) => target?.items.some((item) => item.id === row.item_id)) || data.transactions.some((row) => row.category_scope === `target:${id}`)) {
-      throw new Error('Target tidak dapat dihapus karena masih memiliki pos atau transaksi terkait.');
+    const targetItemIds = new Set((target?.items || []).map((item) => item.id));
+    if (target?.items.length
+      || data.contributions.some((row) => targetItemIds.has(row.item_id))
+      || data.transactions.some((row) => Number(row.target_id) === id || row.category_scope === `target:${id}`)
+      || (data.budgetEvents || []).some((event) => event.id === id && (event.sub_events.length > 0 || event.item_count > 0))) {
+      throw new Error('Target tidak dapat dihapus karena masih memiliki pos, budget, atau transaksi terkait.');
     }
     data.targets = data.targets.filter((row) => row.id !== id);
+    data.budgetEvents = (data.budgetEvents || []).filter((event) => event.id !== id);
     writeLocal(data);
     return true;
   }),

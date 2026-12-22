@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, inject, computed, onMounted } from 'vue';
-import { authService, transaksiService, rencanaService, TamuServices, pengantinService, Transaksi, RencanaItem, Pengantin, User } from '../../services/api';
+import { authService, rencanaService, TamuServices, pengantinService, RencanaItem, Pengantin, User } from '../../services/api';
+import { tabunganService, type BudgetEvent, type SavingsSummary, type SavingsTransaction } from '../../services/tabunganService';
 
 const user = ref<User>(authService.getUser() || { name: 'Pengantin', role: 'Calon Pengantin', username: 'user', id_user: '' });
 
@@ -96,11 +97,12 @@ const fetchWeddingProfile = async () => {
   }
 };
 
-const transaksiTerakhir = ref<Transaksi[]>([]);
-const totalSaldo = ref(0);
-const totalDebit = ref(0);
-const totalKredit = ref(0);
-const jumlahTransaksi = ref(0);
+const savingsSummary = ref<SavingsSummary | null>(null);
+const savingsTargets = ref<BudgetEvent[]>([]);
+const savingsTransactions = ref<SavingsTransaction[]>([]);
+const selectedTarget = ref<string>('all');
+const isLoadingTransaksi = ref(true);
+const errorTransaksi = ref('');
 
 const rencanaList = ref<RencanaItem[]>([]);
 const jumlahRencana = ref(0);
@@ -109,12 +111,19 @@ const jumlahSelesai = ref(0);
 const jumlahTamu = ref(0);
 const jumlahTamuHadir = ref(0);
 
-const isLoadingTransaksi = ref(true);
 const isLoadingRencana = ref(true);
 const isLoadingTamu = ref(true);
 
-const errorTransaksi = ref('');
 const errorRencana = ref('');
+
+const scopedTransactions = computed(() => selectedTarget.value === 'all'
+  ? savingsTransactions.value
+  : savingsTransactions.value.filter((item) => String(item.target_id) === String(selectedTarget.value)));
+const transaksiTerakhir = computed(() => scopedTransactions.value.slice(0, 4));
+const jumlahTransaksi = computed(() => scopedTransactions.value.length);
+const totalSaldo = computed(() => savingsSummary.value?.total_saldo_gabungan || 0);
+const totalDebit = computed(() => savingsSummary.value?.total_masuk || 0);
+const totalKredit = computed(() => savingsSummary.value?.total_keluar || 0);
 
 const namaPassangan = computed(() => {
   const p = weddingData.value;
@@ -193,7 +202,7 @@ const ringkasan = computed(() => [
   {
     label: 'Tabungan',
     nilai: isLoadingTransaksi.value ? 'Memuat...' : formatRupiah(totalSaldo.value),
-    subtext: isLoadingTransaksi.value ? 'Mengambil ringkasan' : `Debit ${formatRupiah(totalDebit.value)} | Kredit ${formatRupiah(totalKredit.value)}`,
+    subtext: isLoadingTransaksi.value ? 'Mengambil ringkasan' : `Vian ${formatRupiah(savingsSummary.value?.vian.saldo || 0)} | Vio ${formatRupiah(savingsSummary.value?.vio.saldo || 0)}`,
     icon: 'bi bi-wallet2',
     badgeClass: 'shadcn-badge-warning',
     bg: 'card-bg-warning'
@@ -223,30 +232,55 @@ const formatRupiah = (value: number | string) => {
 const normKonfirmasi = (v: unknown): string => String(v ?? '').trim().toLowerCase();
 const normStatus = (v: unknown): string => String(v ?? '').trim().toLowerCase();
 
-const fetchTransaksi = async () => {
+const targetStorageKey = () => `wedding-planner-dashboard-target:${getActiveUid() || 'shared'}`;
+let summaryRequestId = 0;
+
+const fetchSavingsSummary = async (showLoading = true) => {
+  const requestId = ++summaryRequestId;
+  if (showLoading) isLoadingTransaksi.value = true;
+  errorTransaksi.value = '';
+  try {
+    const scope = selectedTarget.value === 'all' ? null : selectedTarget.value;
+    const data = await tabunganService.getSummary(scope);
+    if (requestId === summaryRequestId) savingsSummary.value = data;
+  } catch (error) {
+    console.error('Gagal memuat ringkasan tabungan:', error);
+    if (requestId === summaryRequestId) errorTransaksi.value = 'Gagal memuat ringkasan tabungan.';
+  } finally {
+    if (requestId === summaryRequestId) isLoadingTransaksi.value = false;
+  }
+};
+
+const fetchTabungan = async () => {
   isLoadingTransaksi.value = true;
   errorTransaksi.value = '';
   try {
-    const uid = getActiveUid();
-    const data = await transaksiService.getTransaksi(uid);
-    const mine = filterOwned((Array.isArray(data) ? data : []) as unknown as Record<string, unknown>[]) as unknown as Transaksi[];
-    transaksiTerakhir.value = [...mine].slice(-4).reverse();
-    totalDebit.value = mine.reduce((sum, item) => {
-      const v = Number(item.Kredit_Debit) || 0;
-      return sum + (v > 0 ? v : 0);
-    }, 0);
-    totalKredit.value = mine.reduce((sum, item) => {
-      const v = Number(item.Kredit_Debit) || 0;
-      return sum + (v < 0 ? Math.abs(v) : 0);
-    }, 0);
-    totalSaldo.value = totalDebit.value - totalKredit.value;
-    jumlahTransaksi.value = mine.length;
+    const [events, transactions] = await Promise.all([
+      tabunganService.getBudgetEvents(),
+      tabunganService.getTransactions(),
+    ]);
+    savingsTargets.value = events;
+    savingsTransactions.value = transactions;
+    let saved = 'all';
+    try { saved = localStorage.getItem(targetStorageKey()) || 'all'; } catch { /* abaikan storage penuh/private */ }
+    if (saved !== 'all' && events.some((event) => String(event.id) === saved)) {
+      selectedTarget.value = saved;
+    } else if (selectedTarget.value !== 'all' && !events.some((event) => String(event.id) === selectedTarget.value)) {
+      selectedTarget.value = 'all';
+    }
+    await fetchSavingsSummary(false);
   } catch (error) {
-    console.error('Gagal memuat transaksi:', error);
-    errorTransaksi.value = 'Gagal memuat ringkasan transaksi.';
-  } finally {
+    console.error('Gagal memuat tabungan:', error);
+    errorTransaksi.value = 'Gagal memuat ringkasan tabungan.';
     isLoadingTransaksi.value = false;
   }
+};
+
+const selectTarget = async (value: string) => {
+  if (selectedTarget.value === value) return;
+  selectedTarget.value = value;
+  try { localStorage.setItem(targetStorageKey(), value); } catch { /* abaikan storage penuh/private */ }
+  await fetchSavingsSummary();
 };
 
 const fetchRencana = async () => {
@@ -285,7 +319,7 @@ const fetchTamu = async () => {
 
 onMounted(async () => {
   getActiveUid();
-  await Promise.all([fetchWeddingProfile(), fetchTransaksi(), fetchRencana(), fetchTamu()]);
+  await Promise.all([fetchWeddingProfile(), fetchTabungan(), fetchRencana(), fetchTamu()]);
 });
 </script>
 
@@ -319,6 +353,97 @@ onMounted(async () => {
             </span>
             <span class="d-block text-secondary small fw-semibold mt-1">{{ sisaHariSubtext }}</span>
           </template>
+        </div>
+      </div>
+    </section>
+
+    <section class="shadcn-card p-3 p-sm-4 dash-savings-section" aria-labelledby="dash-savings-heading">
+      <div class="d-flex flex-column flex-sm-row justify-content-between align-items-start align-items-sm-center gap-2 mb-3">
+        <div>
+          <h2 id="dash-savings-heading" class="h5 fw-bold mb-1 text-dark">
+            <i class="bi bi-wallet2 text-primary me-2" aria-hidden="true"></i>Ringkasan Tabungan
+          </h2>
+          <small class="text-secondary">Pilih target untuk melihat saldo dan progres tiap kantong tabungan.</small>
+        </div>
+        <router-link to="/dashboard/transaksi" class="btn btn-sm btn-outline-primary px-3 align-self-start align-self-sm-center">
+          Kelola Tabungan
+        </router-link>
+      </div>
+
+      <div class="dash-target-pills mb-3" role="group" aria-label="Pilih Target Tabungan">
+        <button
+          type="button"
+          class="dash-target-pill"
+          :class="{ active: selectedTarget === 'all' }"
+          :aria-pressed="selectedTarget === 'all'"
+          @click="selectTarget('all')"
+        >Semua Target</button>
+        <button
+          v-for="event in savingsTargets"
+          :key="event.id"
+          type="button"
+          class="dash-target-pill"
+          :class="{ active: selectedTarget === String(event.id) }"
+          :aria-pressed="selectedTarget === String(event.id)"
+          @click="selectTarget(String(event.id))"
+        >{{ event.name }}</button>
+      </div>
+
+      <div v-if="errorTransaksi" class="alert alert-danger py-2 px-3 small d-flex justify-content-between align-items-center gap-2" role="alert">
+        <span>{{ errorTransaksi }}</span>
+        <button type="button" class="btn btn-sm btn-shadcn-outline" @click="fetchTabungan">Coba Lagi</button>
+      </div>
+
+      <div v-else-if="isLoadingTransaksi && !savingsSummary" class="text-center py-4 text-secondary">
+        <div class="spinner-border spinner-border-sm text-primary mb-2" role="status"></div>
+        <p class="small mb-0">Memuat ringkasan tabungan...</p>
+      </div>
+
+      <div v-else-if="savingsSummary" class="row g-2 g-sm-3" :class="{ 'dash-summary-loading': isLoadingTransaksi }">
+        <div class="col-12 col-md-4">
+          <div class="dash-saving-box dash-saving-highlight h-100">
+            <span class="dash-saving-label">Total Saldo Gabungan</span>
+            <strong class="dash-saving-value">{{ formatRupiah(savingsSummary.total_saldo_gabungan) }}</strong>
+            <small class="dash-saving-meta">Sudah Terbayar di Budget: <b class="text-success">{{ formatRupiah(savingsSummary.total_actual_budget || 0) }}</b></small>
+          </div>
+        </div>
+        <div class="col-6 col-md-4">
+          <div class="dash-saving-box h-100">
+            <span class="dash-saving-label">Saldo Vian</span>
+            <strong class="dash-saving-value">{{ formatRupiah(savingsSummary.vian.saldo) }}</strong>
+            <small class="dash-saving-meta">Masuk <b class="text-success">{{ formatRupiah(savingsSummary.vian.masuk) }}</b><br>Keluar <b class="text-danger">{{ formatRupiah(savingsSummary.vian.keluar) }}</b></small>
+          </div>
+        </div>
+        <div class="col-6 col-md-4">
+          <div class="dash-saving-box h-100">
+            <span class="dash-saving-label">Saldo Vio</span>
+            <strong class="dash-saving-value">{{ formatRupiah(savingsSummary.vio.saldo) }}</strong>
+            <small class="dash-saving-meta">Masuk <b class="text-success">{{ formatRupiah(savingsSummary.vio.masuk) }}</b><br>Keluar <b class="text-danger">{{ formatRupiah(savingsSummary.vio.keluar) }}</b></small>
+          </div>
+        </div>
+        <div class="col-12">
+          <div class="dash-saving-box">
+            <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
+              <span class="dash-saving-label">Total Terkumpul</span>
+              <span class="shadcn-badge shadcn-badge-primary">{{ savingsSummary.persentase_tercapai || 0 }}% tercapai</span>
+            </div>
+            <strong class="dash-saving-value mt-2">
+              {{ formatRupiah(savingsSummary.total_terkumpul) }}
+              <span class="dash-saving-target">/ {{ formatRupiah(savingsSummary.total_target) }}</span>
+            </strong>
+            <div class="progress my-2" style="height: 8px; border-radius: 4px; background-color: #ede5fd;">
+              <div
+                class="progress-bar bg-primary"
+                role="progressbar"
+                :style="{ width: `${savingsSummary.persentase_tercapai || 0}%` }"
+                :aria-valuenow="savingsSummary.persentase_tercapai || 0"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-label="Progres Total Terkumpul"
+              ></div>
+            </div>
+            <small class="dash-saving-meta">{{ savingsSummary.persentase_tercapai || 0 }}% tercapai · butuh {{ formatRupiah(savingsSummary.sisa_kebutuhan) }} lagi.</small>
+          </div>
         </div>
       </div>
     </section>
@@ -438,7 +563,7 @@ onMounted(async () => {
 
           <div v-else-if="errorTransaksi" class="alert alert-danger py-2 px-3 small d-flex justify-content-between align-items-center gap-2" role="alert">
             <span>{{ errorTransaksi }}</span>
-            <button type="button" class="btn btn-sm btn-shadcn-outline" @click="fetchTransaksi">Coba Lagi</button>
+            <button type="button" class="btn btn-sm btn-shadcn-outline" @click="fetchTabungan">Coba Lagi</button>
           </div>
 
           <div v-else-if="transaksiTerakhir.length === 0" class="text-center py-4 text-secondary">
@@ -618,6 +743,96 @@ onMounted(async () => {
 .dash-trx-badge {
   font-size: 0.65rem;
   padding: 0.15rem 0.45rem;
+}
+
+.dash-savings-section {
+  border-color: #e4dcfb;
+}
+
+.dash-target-pills {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  overflow-x: auto;
+  padding: 2px 1px 4px;
+  scrollbar-width: none;
+}
+
+.dash-target-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.dash-target-pill {
+  flex: none;
+  border: 1px solid #e4e4e7;
+  background: #ffffff;
+  color: #52525b;
+  border-radius: 999px;
+  padding: 0.45rem 0.85rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.2;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.dash-target-pill.active {
+  background: #7c3aed;
+  border-color: #7c3aed;
+  color: #ffffff;
+}
+
+.dash-target-pill:focus-visible {
+  outline: 2px solid #7c3aed;
+  outline-offset: 2px;
+}
+
+.dash-saving-box {
+  border: 1px solid #ece7fb;
+  border-radius: 0.85rem;
+  background: #fbfaff;
+  padding: 0.85rem 0.95rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.dash-saving-highlight {
+  background: linear-gradient(145deg, #f1ebff, #ffffff 78%);
+  border-color: #d8ccfb;
+}
+
+.dash-saving-label {
+  color: #52525b;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.dash-saving-value {
+  color: #18181b;
+  font-size: clamp(1rem, 2.3vw, 1.3rem);
+  font-weight: 700;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.dash-saving-target {
+  color: #71717a;
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.dash-saving-meta {
+  color: #52525b;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.dash-summary-loading {
+  opacity: 0.65;
+  transition: opacity 0.15s;
 }
 
 @media (max-width: 575.98px) {

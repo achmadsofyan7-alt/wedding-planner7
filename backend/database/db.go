@@ -164,7 +164,6 @@ func AutoMigrate(db *sql.DB) error {
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_savings_targets_name_lower ON savings_targets (LOWER(name));`,
 		`CREATE TABLE IF NOT EXISTS savings_target_items (
 			id BIGSERIAL PRIMARY KEY,
 			target_id BIGINT NOT NULL REFERENCES savings_targets(id) ON DELETE RESTRICT,
@@ -190,6 +189,16 @@ func AutoMigrate(db *sql.DB) error {
 		`DROP INDEX IF EXISTS idx_savings_targets_name_lower;`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_savings_targets_user_name_lower ON savings_targets (id_user, LOWER(name));`,
 		`CREATE INDEX IF NOT EXISTS idx_savings_targets_user ON savings_targets(id_user);`,
+		`INSERT INTO savings_targets (id_user,name,description,is_default)
+		 SELECT u.id_user,'Lamaran','Anggaran persiapan acara lamaran',TRUE
+		 FROM users u
+		 WHERE NOT EXISTS (SELECT 1 FROM savings_targets t WHERE t.id_user=u.id_user AND LOWER(t.name)='lamaran')
+		 ON CONFLICT DO NOTHING;`,
+		`INSERT INTO savings_targets (id_user,name,description,is_default)
+		 SELECT u.id_user,'Nikah','Anggaran persiapan acara pernikahan',TRUE
+		 FROM users u
+		 WHERE NOT EXISTS (SELECT 1 FROM savings_targets t WHERE t.id_user=u.id_user AND LOWER(t.name)='nikah')
+		 ON CONFLICT DO NOTHING;`,
 		`CREATE TABLE IF NOT EXISTS budget_sub_events (
 			id BIGSERIAL PRIMARY KEY,
 			target_id BIGINT NOT NULL REFERENCES savings_targets(id) ON DELETE RESTRICT,
@@ -267,6 +276,24 @@ func AutoMigrate(db *sql.DB) error {
 		`UPDATE transaksi AS trx SET category_scope = 'target:' || target.id::text
 		 FROM savings_targets AS target
 		 WHERE LOWER(trx.kategori) = LOWER(target.name) AND trx.category_scope = 'umum' AND trx.id_user = target.id_user;`,
+		`ALTER TABLE transaksi ADD COLUMN IF NOT EXISTS target_id BIGINT REFERENCES savings_targets(id) ON DELETE RESTRICT;`,
+		`CREATE INDEX IF NOT EXISTS idx_transaksi_target ON transaksi(target_id);`,
+		`UPDATE transaksi AS trx
+		 SET target_id = (
+			SELECT t.id FROM savings_targets t
+			WHERE LOWER(t.name) = 'lamaran' AND t.id_user = trx.id_user
+			ORDER BY t.id ASC LIMIT 1
+		 )
+		 WHERE trx.target_id IS NULL
+		   AND EXISTS (SELECT 1 FROM savings_targets t WHERE LOWER(t.name) = 'lamaran' AND t.id_user = trx.id_user);`,
+		`UPDATE transaksi AS trx
+		 SET target_id = (
+			SELECT t.id FROM savings_targets t
+			WHERE t.id_user = trx.id_user
+			ORDER BY t.id ASC LIMIT 1
+		 )
+		 WHERE trx.target_id IS NULL
+		   AND EXISTS (SELECT 1 FROM savings_targets t WHERE t.id_user = trx.id_user);`,
 		`CREATE TABLE IF NOT EXISTS rencana (
 			id BIGINT PRIMARY KEY,
 			id_user BIGINT REFERENCES users(id_user) ON DELETE CASCADE,

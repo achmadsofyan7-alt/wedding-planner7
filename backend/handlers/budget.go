@@ -11,14 +11,60 @@ import (
 
 const budgetPaymentScope = "budget_payment"
 
-var defaultBudgetGroups = []string{"VENUE", "SESERAHAN DAN HANTARAN", "MAKE UP", "OUTFIT", "TRANSPORTASI"}
-
 func budgetEventDescription(eventName, itemName, note string) string {
 	text := fmt.Sprintf("Budget %s - %s", eventName, itemName)
 	if strings.TrimSpace(note) != "" {
 		text += " · " + strings.TrimSpace(note)
 	}
 	return text
+}
+
+func backfillSavingsTransactionTargets(tx *sql.Tx, idUser int64) error {
+	_, err := tx.Exec(`UPDATE transaksi trx
+		SET target_id = COALESCE(
+			(SELECT t.id FROM savings_targets t WHERE t.id_user=$1 AND LOWER(t.name)='lamaran' ORDER BY t.id ASC LIMIT 1),
+			(SELECT t.id FROM savings_targets t WHERE t.id_user=$1 ORDER BY t.id ASC LIMIT 1)
+		)
+		WHERE trx.id_user=$1 AND trx.target_id IS NULL
+		  AND EXISTS (SELECT 1 FROM savings_targets t WHERE t.id_user=$1)`, idUser)
+	return err
+}
+
+func ensureDefaultBudgetHierarchy(tx *sql.Tx, targetID int64, targetName string) error {
+	var subID int64
+	err := tx.QueryRow(`INSERT INTO budget_sub_events (target_id,name,sort_order)
+		SELECT $1,'Acara Utama',0
+		WHERE NOT EXISTS (SELECT 1 FROM budget_sub_events WHERE target_id=$1)
+		RETURNING id`, targetID).Scan(&subID)
+	if err == sql.ErrNoRows {
+		err = tx.QueryRow(`SELECT id FROM budget_sub_events WHERE target_id=$1
+			ORDER BY (LOWER(name)='acara utama') DESC, sort_order, id LIMIT 1`, targetID).Scan(&subID)
+	}
+	if err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(targetName)) {
+	case "lamaran":
+		if _, err := tx.Exec(`INSERT INTO budget_sub_events (target_id,name,sort_order)
+			SELECT $1,'Kunjungan Balik',1
+			WHERE NOT EXISTS (SELECT 1 FROM budget_sub_events WHERE target_id=$1 AND LOWER(name)='kunjungan balik')`, targetID); err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT INTO budget_groups (sub_event_id,name,sort_order)
+			SELECT $1, g.name, g.ord
+			FROM (VALUES ('VENUE',0),('SESERAHAN DAN HANTARAN',1),('MAKE UP',2),('OUTFIT',3),('TRANSPORTASI',4)) AS g(name,ord)
+			WHERE LOWER((SELECT name FROM budget_sub_events WHERE id=$1))='acara utama'
+			  AND NOT EXISTS (SELECT 1 FROM budget_groups WHERE sub_event_id=$1)`, subID)
+		return err
+	case "nikah":
+		_, err = tx.Exec(`INSERT INTO budget_groups (sub_event_id,name,sort_order)
+			SELECT $1,'UMUM',0
+			WHERE LOWER((SELECT name FROM budget_sub_events WHERE id=$1))='acara utama'
+			  AND NOT EXISTS (SELECT 1 FROM budget_groups WHERE sub_event_id=$1)`, subID)
+		return err
+	default:
+		return nil
+	}
 }
 
 func ensureBudgetDefaults(idUser int64) error {
@@ -39,6 +85,9 @@ func ensureBudgetDefaults(idUser int64) error {
 		return err
 	}
 	if seeded {
+		if err := backfillSavingsTransactionTargets(tx, idUser); err != nil {
+			return err
+		}
 		return tx.Commit()
 	}
 
@@ -62,38 +111,28 @@ func ensureBudgetDefaults(idUser int64) error {
 	rows.Close()
 
 	seed := func(name, description string) error {
-		if existing[strings.ToLower(name)] {
-			return nil
+		key := strings.ToLower(name)
+		if existing[key] {
+			var targetID int64
+			if err := tx.QueryRow(`SELECT id FROM savings_targets WHERE id_user=$1 AND LOWER(name)=LOWER($2) ORDER BY id LIMIT 1`, idUser, name).Scan(&targetID); err != nil {
+				return err
+			}
+			return ensureDefaultBudgetHierarchy(tx, targetID, name)
 		}
 		var targetID int64
 		if err := tx.QueryRow(`INSERT INTO savings_targets (id_user,name,description,is_default) VALUES ($1,$2,$3,TRUE) RETURNING id`, idUser, name, description).Scan(&targetID); err != nil {
 			return err
 		}
-		var subID int64
-		if err := tx.QueryRow(`INSERT INTO budget_sub_events (target_id,name,sort_order) VALUES ($1,'Acara Utama',0) RETURNING id`, targetID).Scan(&subID); err != nil {
-			return err
-		}
-		if name == "Lamaran" {
-			for index, groupName := range defaultBudgetGroups {
-				if _, err := tx.Exec(`INSERT INTO budget_groups (sub_event_id,name,sort_order) VALUES ($1,$2,$3)`, subID, groupName, index); err != nil {
-					return err
-				}
-			}
-			if _, err := tx.Exec(`INSERT INTO budget_sub_events (target_id,name,sort_order) VALUES ($1,'Kunjungan Balik',1)`, targetID); err != nil {
-				return err
-			}
-		} else {
-			if _, err := tx.Exec(`INSERT INTO budget_groups (sub_event_id,name,sort_order) VALUES ($1,'UMUM',0)`, subID); err != nil {
-				return err
-			}
-		}
-		existing[strings.ToLower(name)] = true
-		return nil
+		existing[key] = true
+		return ensureDefaultBudgetHierarchy(tx, targetID, name)
 	}
 	if err := seed("Lamaran", "Anggaran persiapan acara lamaran"); err != nil {
 		return err
 	}
 	if err := seed("Nikah", "Anggaran persiapan acara pernikahan"); err != nil {
+		return err
+	}
+	if err := backfillSavingsTransactionTargets(tx, idUser); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`INSERT INTO budget_seed_state (id_user) VALUES ($1) ON CONFLICT (id_user) DO NOTHING`, idUser); err != nil {
@@ -376,6 +415,16 @@ func deleteBudgetEvent(payload map[string]interface{}) (bool, error) {
 	if childCount > 0 {
 		return false, fmt.Errorf("Event tidak dapat dihapus karena masih memiliki sub-acara.")
 	}
+	var transactionCount, legacyItemCount int64
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM transaksi WHERE target_id=$1`, id).Scan(&transactionCount); err != nil {
+		return false, err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM savings_target_items WHERE target_id=$1`, id).Scan(&legacyItemCount); err != nil {
+		return false, err
+	}
+	if transactionCount > 0 || legacyItemCount > 0 {
+		return false, fmt.Errorf("Event tidak dapat dihapus karena masih memiliki pos atau transaksi terkait.")
+	}
 	if _, err := tx.Exec(`DELETE FROM savings_targets WHERE id=$1 AND id_user=$2`, id, idUser); err != nil {
 		return false, err
 	}
@@ -654,19 +703,19 @@ func saveBudgetPayment(payload map[string]interface{}, update bool) (models.Budg
 		return payment, err
 	}
 
-	var itemID, currentPrice int64
+	var itemID, currentPrice, targetID int64
 	var itemName, eventName string
 	if update {
 		var linked sql.NullInt64
 		err := tx.QueryRow(`SELECT p.id,p.item_id,p.owner,p.amount,p.payment_date::text,p.note,p.linked_transaction_id,
-				bi.total_price,bi.name,t.name
+				bi.total_price,bi.name,t.name,t.id
 			FROM budget_item_payments p
 			JOIN budget_items bi ON bi.id=p.item_id
 			JOIN budget_groups bg ON bg.id=bi.group_id
 			JOIN budget_sub_events se ON se.id=bg.sub_event_id
 			JOIN savings_targets t ON t.id=se.target_id
 			WHERE p.id=$1 AND t.id_user=$2 FOR UPDATE OF p,bi`, payment.ID, idUser).
-			Scan(&payment.ID, &payment.ItemID, &payment.Owner, &payment.Amount, &payment.PaymentDate, &payment.Note, &linked, &currentPrice, &itemName, &eventName)
+			Scan(&payment.ID, &payment.ItemID, &payment.Owner, &payment.Amount, &payment.PaymentDate, &payment.Note, &linked, &currentPrice, &itemName, &eventName, &targetID)
 		if err != nil {
 			if err == sql.ErrNoRows {
 				return payment, fmt.Errorf("Pembayaran tidak ditemukan.")
@@ -685,15 +734,15 @@ func saveBudgetPayment(payload map[string]interface{}, update bool) (models.Budg
 		}
 		description := budgetEventDescription(eventName, itemName, payment.Note)
 		if linked.Valid {
-			result, err := tx.Exec(`UPDATE transaksi SET tanggal=$1,keterangan=$2,kategori=$3,kredit_debit=$4,owner=$5,category_scope=$6
-				WHERE id_transaksi=$7 AND id_user=$8`, payment.PaymentDate, description, eventName, -payment.Amount, payment.Owner, budgetPaymentScope, linked.Int64, idUser)
+			result, err := tx.Exec(`UPDATE transaksi SET tanggal=$1,keterangan=$2,kategori=$3,kredit_debit=$4,owner=$5,category_scope=$6,target_id=$7
+				WHERE id_transaksi=$8 AND id_user=$9`, payment.PaymentDate, description, eventName, -payment.Amount, payment.Owner, budgetPaymentScope, targetID, linked.Int64, idUser)
 			if err != nil {
 				return payment, err
 			}
 			count, _ := result.RowsAffected()
 			if count == 0 {
 				// Linked transaction may have been removed; recreate it atomically.
-				newID, err := createBudgetPaymentTransaction(tx, idUser, eventName, itemName, payment)
+				newID, err := createBudgetPaymentTransaction(tx, idUser, targetID, eventName, itemName, payment)
 				if err != nil {
 					return payment, err
 				}
@@ -703,7 +752,7 @@ func saveBudgetPayment(payload map[string]interface{}, update bool) (models.Budg
 				payment.LinkedTransactionID = &newID
 			}
 		} else {
-			newID, err := createBudgetPaymentTransaction(tx, idUser, eventName, itemName, payment)
+			newID, err := createBudgetPaymentTransaction(tx, idUser, targetID, eventName, itemName, payment)
 			if err != nil {
 				return payment, err
 			}
@@ -717,13 +766,13 @@ func saveBudgetPayment(payload map[string]interface{}, update bool) (models.Budg
 			return payment, err
 		}
 	} else {
-		err := tx.QueryRow(`SELECT bi.id,bi.total_price,bi.name,t.name
+		err := tx.QueryRow(`SELECT bi.id,bi.total_price,bi.name,t.name,t.id
 			FROM budget_items bi
 			JOIN budget_groups bg ON bg.id=bi.group_id
 			JOIN budget_sub_events se ON se.id=bg.sub_event_id
 			JOIN savings_targets t ON t.id=se.target_id
 			WHERE bi.id=$1 AND t.id_user=$2 FOR UPDATE OF bi`, payment.ItemID, idUser).
-			Scan(&itemID, &currentPrice, &itemName, &eventName)
+			Scan(&itemID, &currentPrice, &itemName, &eventName, &targetID)
 		if err != nil {
 			if err == sql.ErrNoRows {
 				return payment, fmt.Errorf("Item anggaran tidak ditemukan.")
@@ -735,8 +784,8 @@ func saveBudgetPayment(payload map[string]interface{}, update bool) (models.Budg
 			return payment, err
 		}
 		description := budgetEventDescription(eventName, itemName, payment.Note)
-		if _, err := tx.Exec(`INSERT INTO transaksi (id_transaksi,id_user,tanggal,keterangan,kategori,kredit_debit,owner,category_scope)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, txID, idUser, payment.PaymentDate, description, eventName, -payment.Amount, payment.Owner, budgetPaymentScope); err != nil {
+		if _, err := tx.Exec(`INSERT INTO transaksi (id_transaksi,id_user,tanggal,keterangan,kategori,kredit_debit,owner,category_scope,target_id)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, txID, idUser, payment.PaymentDate, description, eventName, -payment.Amount, payment.Owner, budgetPaymentScope, targetID); err != nil {
 			return payment, err
 		}
 		if err := tx.QueryRow(`INSERT INTO budget_item_payments (item_id,owner,amount,payment_date,note,linked_transaction_id)
@@ -771,14 +820,14 @@ func nextBudgetTransactionID(tx *sql.Tx) (int64, error) {
 	return id, nil
 }
 
-func createBudgetPaymentTransaction(tx *sql.Tx, idUser int64, eventName, itemName string, payment models.BudgetPayment) (int64, error) {
+func createBudgetPaymentTransaction(tx *sql.Tx, idUser, targetID int64, eventName, itemName string, payment models.BudgetPayment) (int64, error) {
 	txID, err := nextBudgetTransactionID(tx)
 	if err != nil {
 		return 0, err
 	}
 	description := budgetEventDescription(eventName, itemName, payment.Note)
-	if _, err := tx.Exec(`INSERT INTO transaksi (id_transaksi,id_user,tanggal,keterangan,kategori,kredit_debit,owner,category_scope)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, txID, idUser, payment.PaymentDate, description, eventName, -payment.Amount, payment.Owner, budgetPaymentScope); err != nil {
+	if _, err := tx.Exec(`INSERT INTO transaksi (id_transaksi,id_user,tanggal,keterangan,kategori,kredit_debit,owner,category_scope,target_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, txID, idUser, payment.PaymentDate, description, eventName, -payment.Amount, payment.Owner, budgetPaymentScope, targetID); err != nil {
 		return 0, err
 	}
 	return txID, nil

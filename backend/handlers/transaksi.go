@@ -52,16 +52,27 @@ func InsertTransaksi(item *models.Transaksi) error {
 	if item.IDTransaksi == 0 {
 		item.IDTransaksi = time.Now().UnixMilli()
 	}
+	var targetID interface{}
+	if item.TargetID != nil && *item.TargetID > 0 {
+		targetID = *item.TargetID
+	}
 
-	query := `INSERT INTO transaksi (id_transaksi, id_user, tanggal, keterangan, kategori, kredit_debit) VALUES ($1, $2, $3, $4, $5, $6)`
-	_, err := database.DB.Exec(query, item.IDTransaksi, item.IDUser, item.Tanggal, item.Keterangan, item.Kategori, item.KreditDebit)
+	query := `INSERT INTO transaksi (id_transaksi, id_user, tanggal, keterangan, kategori, kredit_debit, target_id)
+		VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::bigint,
+			(SELECT id FROM savings_targets WHERE id_user=$2 AND LOWER(name)='lamaran' ORDER BY id ASC LIMIT 1),
+			(SELECT id FROM savings_targets WHERE id_user=$2 ORDER BY id ASC LIMIT 1)))`
+	_, err := database.DB.Exec(query, item.IDTransaksi, item.IDUser, item.Tanggal, item.Keterangan, item.Kategori, item.KreditDebit, targetID)
 	return err
 }
 
 // UpdateTransaksi updates an existing transaction
 func UpdateTransaksi(item *models.Transaksi) error {
-	query := `UPDATE transaksi SET tanggal = $1, keterangan = $2, kategori = $3, kredit_debit = $4 WHERE id_transaksi = $5`
-	res, err := database.DB.Exec(query, item.Tanggal, item.Keterangan, item.Kategori, item.KreditDebit, item.IDTransaksi)
+	var targetID interface{}
+	if item.TargetID != nil && *item.TargetID > 0 {
+		targetID = *item.TargetID
+	}
+	query := `UPDATE transaksi SET tanggal = $1, keterangan = $2, kategori = $3, kredit_debit = $4, target_id = COALESCE($5::bigint, target_id) WHERE id_transaksi = $6`
+	res, err := database.DB.Exec(query, item.Tanggal, item.Keterangan, item.Kategori, item.KreditDebit, targetID, item.IDTransaksi)
 	if err != nil {
 		return err
 	}

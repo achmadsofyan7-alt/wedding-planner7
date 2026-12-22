@@ -85,10 +85,13 @@ func TestSplitExpenseHasExactOddRupiahAllocation(t *testing.T) {
 }
 
 func TestSavingsTransactionValidation(t *testing.T) {
-	base := map[string]interface{}{"id_user": float64(4), "tanggal": "2026-12-21", "keterangan": "  Gaji  ", "amount": float64(2000000), "type": "masuk", "owner": "vian", "category_scope": "umum"}
+	base := map[string]interface{}{"id_user": float64(4), "tanggal": "2026-12-21", "keterangan": "  Gaji  ", "amount": float64(2000000), "type": "masuk", "owner": "vian", "category_scope": "umum", "target_id": float64(2)}
 	item, err := parseSavingsTransaction(base, false)
 	if err != nil || item.Keterangan != "Gaji" || item.Kategori != "Umum" || item.KreditDebit != 2_000_000 {
 		t.Fatalf("valid income: item=%+v err=%v", item, err)
+	}
+	if item.TargetID == nil || *item.TargetID != 2 {
+		t.Fatalf("target_id not parsed: %+v", item.TargetID)
 	}
 	base["owner"] = "split_50_50"
 	if _, err := parseSavingsTransaction(base, false); err == nil {
@@ -103,6 +106,37 @@ func TestSavingsTransactionValidation(t *testing.T) {
 	base["tanggal"] = "2026-02-30"
 	if _, err := parseSavingsTransaction(base, false); err == nil {
 		t.Fatal("invalid calendar date must be rejected")
+	}
+
+	expense := map[string]interface{}{"id_user": float64(4), "tanggal": "2026-12-21", "keterangan": "Tarik tunai", "amount": float64(150000), "type": "keluar", "owner": "split_50_50", "target_id": float64(2), "category_scope": "target:9"}
+	parsed, err := parseSavingsTransaction(expense, false)
+	if err != nil || parsed.Kategori != "Luar Target" || parsed.CategoryScope != "luar_target" || parsed.KreditDebit != -150000 {
+		t.Fatalf("valid expense target: item=%+v err=%v", parsed, err)
+	}
+	expense["owner"] = "vian"
+	delete(expense, "target_id")
+	if _, err := parseSavingsTransaction(expense, false); err == nil {
+		t.Fatal("transaction without target_id must be rejected")
+	}
+}
+
+func TestSavingsTargetScopeParsing(t *testing.T) {
+	for _, value := range []interface{}{nil, "", "all", "ALL", 0.0} {
+		if id, err := parseSavingsTargetScope(value); err != nil || id != 0 {
+			t.Fatalf("scope %v = (%d, %v), want all", value, id, err)
+		}
+	}
+	for _, value := range []interface{}{"3", float64(7), int64(9)} {
+		expected := ParseInt64(value)
+		if id, err := parseSavingsTargetScope(value); err != nil || id != expected || id <= 0 {
+			t.Fatalf("scope %v = (%d, %v), want %d", value, id, err, expected)
+		}
+	}
+	if _, err := parseSavingsTargetScope("not-an-id"); err == nil {
+		t.Fatal("invalid target scope must fail")
+	}
+	if _, err := parseSavingsTargetScope(-1.0); err == nil {
+		t.Fatal("negative target scope must fail")
 	}
 }
 

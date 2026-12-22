@@ -54,7 +54,7 @@ func HandleSavingsAction(w http.ResponseWriter, action string, payload map[strin
 	case "delete_savings_transaction":
 		data, err = deleteSavingsTransaction(payload)
 	case "list_targets":
-		data, err = listSavingsTargets()
+		data, err = listSavingsTargets(payload)
 	case "create_target":
 		data, err = saveSavingsTarget(payload, false)
 	case "update_target":
@@ -130,16 +130,42 @@ func HandleSavingsAction(w http.ResponseWriter, action string, payload map[strin
 	SendJSON(w, status, models.APIResponse{Status: "success", Data: data})
 }
 
-func getSavingsSummary(payload map[string]interface{}) (map[string]interface{}, error) {
+func parseSavingsTargetScope(value interface{}) (int64, error) {
+	if value == nil {
+		return 0, nil
+	}
+	if text, ok := value.(string); ok {
+		text = strings.ToLower(strings.TrimSpace(text))
+		if text == "" || text == "all" || text == "null" {
+			return 0, nil
+		}
+		id, err := strconv.ParseInt(text, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("Target tabungan tidak valid.")
+		}
+		if id < 0 {
+			return 0, fmt.Errorf("Target tabungan tidak valid.")
+		}
+		return id, nil
+	}
+	id := ParseInt64(value)
+	if id < 0 {
+		return 0, fmt.Errorf("Target tabungan tidak valid.")
+	}
+	return id, nil
+}
+
+func computeSavingsSummary(idUser, targetID int64) (map[string]interface{}, error) {
 	var totalMasukValue, totalKeluarValue, vianMasukValue, vianKeluarValue, vioMasukValue, vioKeluarValue float64
 	err := database.DB.QueryRow(`SELECT
 		COALESCE(SUM(CASE WHEN kredit_debit > 0 THEN kredit_debit ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN kredit_debit < 0 THEN -kredit_debit ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN kredit_debit > 0 AND owner <> 'vio' THEN kredit_debit ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN kredit_debit > 0 AND owner = 'vian' THEN kredit_debit ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN kredit_debit < 0 AND owner = 'vian' THEN -kredit_debit WHEN kredit_debit < 0 AND owner = 'split_50_50' THEN FLOOR(-kredit_debit / 2) ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN kredit_debit > 0 AND owner = 'vio' THEN kredit_debit ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN kredit_debit < 0 AND owner = 'vio' THEN -kredit_debit WHEN kredit_debit < 0 AND owner = 'split_50_50' THEN CEIL(-kredit_debit / 2) ELSE 0 END),0)
-		FROM transaksi WHERE id_user=$1`, ParseInt64(payload["id_user"])).Scan(&totalMasukValue, &totalKeluarValue, &vianMasukValue, &vianKeluarValue, &vioMasukValue, &vioKeluarValue)
+		FROM transaksi
+		WHERE id_user=$1 AND ($2::bigint = 0 OR target_id=$2)`, idUser, targetID).Scan(&totalMasukValue, &totalKeluarValue, &vianMasukValue, &vianKeluarValue, &vioMasukValue, &vioKeluarValue)
 	if err != nil {
 		return nil, err
 	}
@@ -147,14 +173,13 @@ func getSavingsSummary(payload map[string]interface{}) (map[string]interface{}, 
 	vianMasuk, vianKeluar := int64(vianMasukValue), int64(vianKeluarValue)
 	vioMasuk, vioKeluar := int64(vioMasukValue), int64(vioKeluarValue)
 
-	idUser := ParseInt64(payload["id_user"])
 	var targetTotal, totalActualBudget int64
 	if err := database.DB.QueryRow(`SELECT COALESCE(SUM(bi.total_price),0)
 		FROM budget_items bi
 		JOIN budget_groups bg ON bg.id=bi.group_id
 		JOIN budget_sub_events se ON se.id=bg.sub_event_id
 		JOIN savings_targets t ON t.id=se.target_id
-		WHERE t.id_user=$1`, idUser).Scan(&targetTotal); err != nil {
+		WHERE t.id_user=$1 AND ($2::bigint = 0 OR t.id=$2)`, idUser, targetID).Scan(&targetTotal); err != nil {
 		return nil, err
 	}
 	if err := database.DB.QueryRow(`SELECT COALESCE(SUM(p.amount),0)
@@ -163,10 +188,88 @@ func getSavingsSummary(payload map[string]interface{}) (map[string]interface{}, 
 		JOIN budget_groups bg ON bg.id=bi.group_id
 		JOIN budget_sub_events se ON se.id=bg.sub_event_id
 		JOIN savings_targets t ON t.id=se.target_id
-		WHERE t.id_user=$1`, idUser).Scan(&totalActualBudget); err != nil {
+		WHERE t.id_user=$1 AND ($2::bigint = 0 OR t.id=$2)`, idUser, targetID).Scan(&totalActualBudget); err != nil {
 		return nil, err
 	}
 	return savingsSummaryTotals(vianMasuk, vianKeluar, vioMasuk, vioKeluar, totalMasuk, totalKeluar, targetTotal, totalActualBudget), nil
+}
+
+func listSavingsSummariesByTarget(idUser int64) ([]map[string]interface{}, error) {
+	rows, err := database.DB.Query(`SELECT id,name,description,is_default FROM savings_targets WHERE id_user=$1 ORDER BY is_default DESC,id ASC`, idUser)
+	if err != nil {
+		return nil, err
+	}
+	type targetRow struct {
+		id                int64
+		name, description string
+		isDefault         bool
+	}
+	targets := make([]targetRow, 0)
+	for rows.Next() {
+		var row targetRow
+		if err := rows.Scan(&row.id, &row.name, &row.description, &row.isDefault); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		targets = append(targets, row)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	result := make([]map[string]interface{}, 0, len(targets))
+	for _, target := range targets {
+		summary, err := computeSavingsSummary(idUser, target.id)
+		if err != nil {
+			return nil, err
+		}
+		summary["target_id"] = target.id
+		summary["name"] = target.name
+		summary["description"] = target.description
+		summary["is_default"] = target.isDefault
+		result = append(result, summary)
+	}
+	return result, nil
+}
+
+func getSavingsSummary(payload map[string]interface{}) (map[string]interface{}, error) {
+	idUser := ParseInt64(payload["id_user"])
+	if idUser <= 0 {
+		return nil, fmt.Errorf("Akun pengguna tidak valid.")
+	}
+	if err := ensureBudgetDefaults(idUser); err != nil {
+		return nil, err
+	}
+	targetID, err := parseSavingsTargetScope(payload["target_id"])
+	if err != nil {
+		return nil, err
+	}
+	if targetID > 0 {
+		var exists int64
+		if err := database.DB.QueryRow(`SELECT id FROM savings_targets WHERE id=$1 AND id_user=$2`, targetID, idUser).Scan(&exists); err != nil {
+			if err == sql.ErrNoRows {
+				return nil, fmt.Errorf("Target tabungan tidak ditemukan.")
+			}
+			return nil, err
+		}
+	}
+	summary, err := computeSavingsSummary(idUser, targetID)
+	if err != nil {
+		return nil, err
+	}
+	if targetID > 0 {
+		summary["target_id"] = targetID
+	} else {
+		summary["target_id"] = nil
+	}
+	byTarget, err := listSavingsSummariesByTarget(idUser)
+	if err != nil {
+		return nil, err
+	}
+	summary["by_target"] = byTarget
+	return summary, nil
 }
 
 func savingsSummaryTotals(vianMasuk, vianKeluar, vioMasuk, vioKeluar, totalMasuk, totalKeluar, targetTotal, actualBudget int64) map[string]interface{} {
@@ -196,13 +299,24 @@ func savingsSummaryTotals(vianMasuk, vianKeluar, vioMasuk, vioKeluar, totalMasuk
 }
 
 func listSavingsTransactions(payload map[string]interface{}) ([]models.Transaksi, error) {
-	query := `SELECT id_transaksi, id_user, tanggal, keterangan, kategori, kredit_debit, owner, category_scope FROM transaksi WHERE 1=1`
+	idUser := ParseInt64(payload["id_user"])
+	if idUser > 0 {
+		if err := ensureBudgetDefaults(idUser); err != nil {
+			return nil, err
+		}
+	}
+	query := `SELECT id_transaksi, id_user, tanggal, keterangan, kategori, kredit_debit, owner, category_scope, target_id FROM transaksi WHERE 1=1`
 	args := []interface{}{}
 	add := func(fragment string, value interface{}) {
 		args = append(args, value)
 		query += fmt.Sprintf(" AND %s $%d", fragment, len(args))
 	}
-	add("id_user =", ParseInt64(payload["id_user"]))
+	add("id_user =", idUser)
+	if scopeID, err := parseSavingsTargetScope(payload["target_id"]); err != nil {
+		return nil, err
+	} else if scopeID > 0 {
+		add("target_id =", scopeID)
+	}
 	if date := stringValue(payload["startDate"]); date != "" {
 		add("tanggal >=", date)
 	}
@@ -236,8 +350,13 @@ func listSavingsTransactions(payload map[string]interface{}) ([]models.Transaksi
 	items := make([]models.Transaksi, 0)
 	for rows.Next() {
 		var item models.Transaksi
-		if err := rows.Scan(&item.IDTransaksi, (*NullInt64)(&item.IDUser), &item.Tanggal, &item.Keterangan, (*NullStr)(&item.Kategori), &item.KreditDebit, &item.Owner, &item.CategoryScope); err != nil {
+		var targetID sql.NullInt64
+		if err := rows.Scan(&item.IDTransaksi, (*NullInt64)(&item.IDUser), &item.Tanggal, &item.Keterangan, (*NullStr)(&item.Kategori), &item.KreditDebit, &item.Owner, &item.CategoryScope, &targetID); err != nil {
 			return nil, err
+		}
+		if targetID.Valid {
+			id := targetID.Int64
+			item.TargetID = &id
 		}
 		items = append(items, item)
 	}
@@ -266,6 +385,11 @@ func parseSavingsTransaction(payload map[string]interface{}, update bool) (model
 	if amountErr != nil || amount <= 0 || item.Keterangan == "" || !validSavingsDate(item.Tanggal) || (kind != "masuk" && kind != "keluar") {
 		return item, fmt.Errorf("Isi keterangan, tanggal, tipe, dan nominal lebih dari nol.")
 	}
+	targetID := ParseInt64(payload["target_id"])
+	if targetID <= 0 {
+		return item, fmt.Errorf("Target tabungan wajib dipilih.")
+	}
+	item.TargetID = &targetID
 	if item.Owner != "vian" && item.Owner != "vio" && item.Owner != "split_50_50" {
 		return item, fmt.Errorf("Pemilik transaksi tidak valid.")
 	}
@@ -278,14 +402,8 @@ func parseSavingsTransaction(payload map[string]interface{}, update bool) (model
 		item.Kategori = "Umum"
 	} else {
 		item.KreditDebit = -float64(amount)
-		if item.CategoryScope == "" {
-			item.CategoryScope = "luar_target"
-		}
-		if item.CategoryScope == "luar_target" {
-			item.Kategori = "Luar Target"
-		} else if !strings.HasPrefix(item.CategoryScope, "target:") || ParseInt64(strings.TrimPrefix(item.CategoryScope, "target:")) <= 0 {
-			return item, fmt.Errorf("Kategori transaksi tidak valid.")
-		}
+		item.CategoryScope = "luar_target"
+		item.Kategori = "Luar Target"
 	}
 	if update && item.IDTransaksi <= 0 {
 		return item, fmt.Errorf("Transaksi tidak ditemukan.")
@@ -301,19 +419,20 @@ func saveSavingsTransaction(payload map[string]interface{}, update bool) (models
 	if err != nil {
 		return item, err
 	}
+	if item.IDUser <= 0 {
+		return item, fmt.Errorf("Akun pengguna tidak valid.")
+	}
 	tx, err := database.DB.Begin()
 	if err != nil {
 		return item, err
 	}
 	defer tx.Rollback()
-	if strings.HasPrefix(item.CategoryScope, "target:") {
-		err = tx.QueryRow(`SELECT name FROM savings_targets WHERE id=$1 FOR KEY SHARE`, ParseInt64(strings.TrimPrefix(item.CategoryScope, "target:"))).Scan(&item.Kategori)
+	var targetName string
+	if err := tx.QueryRow(`SELECT name FROM savings_targets WHERE id=$1 AND id_user=$2 FOR KEY SHARE`, *item.TargetID, item.IDUser).Scan(&targetName); err != nil {
 		if err == sql.ErrNoRows {
-			return item, fmt.Errorf("Target tidak ditemukan.")
+			return item, fmt.Errorf("Target tabungan tidak ditemukan.")
 		}
-		if err != nil {
-			return item, err
-		}
+		return item, err
 	}
 	if update {
 		var existingScope string
@@ -326,7 +445,7 @@ func saveSavingsTransaction(payload map[string]interface{}, update bool) (models
 		if existingScope == budgetPaymentScope {
 			return item, fmt.Errorf("Transaksi pembayaran budget harus diubah melalui detail item budget.")
 		}
-		result, err := tx.Exec(`UPDATE transaksi SET tanggal=$1, keterangan=$2, kategori=$3, kredit_debit=$4, owner=$5, category_scope=$6 WHERE id_transaksi=$7 AND id_user=$8`, item.Tanggal, item.Keterangan, item.Kategori, item.KreditDebit, item.Owner, item.CategoryScope, item.IDTransaksi, item.IDUser)
+		result, err := tx.Exec(`UPDATE transaksi SET tanggal=$1, keterangan=$2, kategori=$3, kredit_debit=$4, owner=$5, category_scope=$6, target_id=$7 WHERE id_transaksi=$8 AND id_user=$9`, item.Tanggal, item.Keterangan, item.Kategori, item.KreditDebit, item.Owner, item.CategoryScope, *item.TargetID, item.IDTransaksi, item.IDUser)
 		if err != nil {
 			return item, err
 		}
@@ -335,7 +454,7 @@ func saveSavingsTransaction(payload map[string]interface{}, update bool) (models
 			return item, fmt.Errorf("Transaksi tidak ditemukan.")
 		}
 	} else {
-		_, err := tx.Exec(`INSERT INTO transaksi (id_transaksi,id_user,tanggal,keterangan,kategori,kredit_debit,owner,category_scope) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, item.IDTransaksi, nullableUser(item.IDUser), item.Tanggal, item.Keterangan, item.Kategori, item.KreditDebit, item.Owner, item.CategoryScope)
+		_, err := tx.Exec(`INSERT INTO transaksi (id_transaksi,id_user,tanggal,keterangan,kategori,kredit_debit,owner,category_scope,target_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, item.IDTransaksi, item.IDUser, item.Tanggal, item.Keterangan, item.Kategori, item.KreditDebit, item.Owner, item.CategoryScope, *item.TargetID)
 		if err != nil {
 			return item, err
 		}
@@ -367,13 +486,18 @@ func deleteSavingsTransaction(payload map[string]interface{}) (bool, error) {
 	return true, nil
 }
 
-func listSavingsTargets() ([]models.SavingsTarget, error) {
+func listSavingsTargets(payload map[string]interface{}) ([]models.SavingsTarget, error) {
+	idUser := ParseInt64(payload["id_user"])
+	if idUser <= 0 {
+		return nil, fmt.Errorf("Akun pengguna tidak valid.")
+	}
 	rows, err := database.DB.Query(`SELECT t.id,t.name,t.description,t.is_default, i.id,i.name,i.target_vian,i.target_vio,
 		COALESCE(SUM(c.amount) FILTER (WHERE c.owner='vian'),0), COALESCE(SUM(c.amount) FILTER (WHERE c.owner='vio'),0)
 		FROM savings_targets t LEFT JOIN savings_target_items i ON i.target_id=t.id
 		LEFT JOIN savings_item_contributions c ON c.item_id=i.id
+		WHERE t.id_user=$1
 		GROUP BY t.id,t.name,t.description,t.is_default,i.id,i.name,i.target_vian,i.target_vio
-		ORDER BY t.is_default DESC,t.id,i.id`)
+		ORDER BY t.is_default DESC,t.id,i.id`, idUser)
 	if err != nil {
 		return nil, err
 	}
@@ -413,7 +537,12 @@ func listSavingsTargets() ([]models.SavingsTarget, error) {
 			itemIndex[targets[targetIndex].Items[itemIndexInTarget].ID] = struct{ targetIndex, itemIndex int }{targetIndex, itemIndexInTarget}
 		}
 	}
-	contributionRows, err := database.DB.Query(`SELECT id,item_id,owner,amount,date::text,note FROM savings_item_contributions ORDER BY date DESC,id DESC`)
+	contributionRows, err := database.DB.Query(`SELECT c.id,c.item_id,c.owner,c.amount,c.date::text,c.note
+		FROM savings_item_contributions c
+		JOIN savings_target_items i ON i.id=c.item_id
+		JOIN savings_targets t ON t.id=i.target_id
+		WHERE t.id_user=$1
+		ORDER BY c.date DESC,c.id DESC`, idUser)
 	if err != nil {
 		return nil, err
 	}
@@ -432,13 +561,17 @@ func listSavingsTargets() ([]models.SavingsTarget, error) {
 }
 
 func saveSavingsTarget(payload map[string]interface{}, update bool) (models.SavingsTarget, error) {
+	idUser := ParseInt64(payload["id_user"])
+	if idUser <= 0 {
+		return models.SavingsTarget{}, fmt.Errorf("Akun pengguna tidak valid.")
+	}
 	target := models.SavingsTarget{ID: ParseInt64(payload["id"]), Name: strings.TrimSpace(stringValue(payload["name"])), Description: strings.TrimSpace(stringValue(payload["description"]))}
 	if target.Name == "" || len([]rune(target.Name)) > 100 {
 		return target, fmt.Errorf("Nama target wajib diisi.")
 	}
 	var err error
 	if update {
-		result, execErr := database.DB.Exec(`UPDATE savings_targets SET name=$1,description=$2,updated_at=NOW() WHERE id=$3`, target.Name, target.Description, target.ID)
+		result, execErr := database.DB.Exec(`UPDATE savings_targets SET name=$1,description=$2,updated_at=NOW() WHERE id=$3 AND id_user=$4`, target.Name, target.Description, target.ID, idUser)
 		err = execErr
 		if err == nil {
 			count, _ := result.RowsAffected()
@@ -447,36 +580,42 @@ func saveSavingsTarget(payload map[string]interface{}, update bool) (models.Savi
 			}
 		}
 	} else {
-		err = database.DB.QueryRow(`INSERT INTO savings_targets(name,description) VALUES($1,$2) RETURNING id`, target.Name, target.Description).Scan(&target.ID)
+		err = database.DB.QueryRow(`INSERT INTO savings_targets(id_user,name,description,is_default) VALUES($1,$2,$3,FALSE) RETURNING id`, idUser, target.Name, target.Description).Scan(&target.ID)
 	}
 	return target, err
 }
 
 func deleteSavingsTarget(payload map[string]interface{}) (bool, error) {
-	id := ParseInt64(payload["id"])
+	id, idUser := ParseInt64(payload["id"]), ParseInt64(payload["id_user"])
+	if idUser <= 0 {
+		return false, fmt.Errorf("Akun pengguna tidak valid.")
+	}
 	tx, err := database.DB.Begin()
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
 	var lockedID int64
-	if err := tx.QueryRow(`SELECT id FROM savings_targets WHERE id=$1 FOR UPDATE`, id).Scan(&lockedID); err != nil {
+	if err := tx.QueryRow(`SELECT id FROM savings_targets WHERE id=$1 AND id_user=$2 FOR UPDATE`, id, idUser).Scan(&lockedID); err != nil {
 		if err == sql.ErrNoRows {
 			return false, fmt.Errorf("Target tidak ditemukan.")
 		}
 		return false, err
 	}
-	var itemCount, transactionCount int64
+	var itemCount, transactionCount, budgetCount int64
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM savings_target_items WHERE target_id=$1`, id).Scan(&itemCount); err != nil {
 		return false, err
 	}
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM transaksi WHERE category_scope=$1`, fmt.Sprintf("target:%d", id)).Scan(&transactionCount); err != nil {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM transaksi WHERE target_id=$1 OR category_scope=$2`, id, fmt.Sprintf("target:%d", id)).Scan(&transactionCount); err != nil {
 		return false, err
 	}
-	if itemCount > 0 || transactionCount > 0 {
-		return false, fmt.Errorf("Target tidak dapat dihapus karena masih memiliki pos atau transaksi terkait.")
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM budget_sub_events WHERE target_id=$1`, id).Scan(&budgetCount); err != nil {
+		return false, err
 	}
-	result, err := tx.Exec(`DELETE FROM savings_targets WHERE id=$1`, id)
+	if itemCount > 0 || transactionCount > 0 || budgetCount > 0 {
+		return false, fmt.Errorf("Target tidak dapat dihapus karena masih memiliki pos, budget, atau transaksi terkait.")
+	}
+	result, err := tx.Exec(`DELETE FROM savings_targets WHERE id=$1 AND id_user=$2`, id, idUser)
 	if err != nil {
 		return false, err
 	}

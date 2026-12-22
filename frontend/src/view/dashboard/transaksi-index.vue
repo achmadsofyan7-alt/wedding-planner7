@@ -29,13 +29,14 @@ const actionError = ref('');
 const confirmBusy = ref(false);
 let confirmAction: (() => Promise<void>) | null = null;
 const editingId = ref<number | string | null>(null);
+const editingTransaction = ref<SavingsTransaction | null>(null);
 
 const selectedEventId = ref<number | null>(null);
 const selectedSubId = ref<number | null>(null);
 const expandedGroupIds = ref<number[]>([]);
 const detailItemId = ref<number | null>(null);
 
-const transactionForm = ref({ type: 'masuk' as SavingsType, owner: 'vian' as SavingsOwner, amount: '', date: today(), category: 'Umum', description: '' });
+const transactionForm = ref({ type: 'masuk' as SavingsType, owner: 'vian' as SavingsOwner, amount: '', date: today(), target_id: 0, description: '' });
 const eventForm = ref({ name: '', description: '' });
 const subEventForm = ref({ name: '' });
 const groupForm = ref({ name: '' });
@@ -49,7 +50,7 @@ const fromDate = ref('');
 const toDate = ref('');
 const ownerFilter = ref('all');
 const typeFilter = ref('all');
-const categoryFilter = ref('all');
+const targetFilter = ref('all');
 
 function dateOnly(date: Date) { return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`; }
 function today() { return dateOnly(new Date()); }
@@ -113,21 +114,20 @@ const modalTitle = computed(() => {
 
 const targetTotal = computed(() => events.value.reduce((sum, event) => sum + event.total_price, 0));
 const recent = computed(() => transactions.value.slice(0, 3));
-const categories = computed(() => {
-  const names = new Set(['Umum', 'Luar Target', ...events.value.map((event) => event.name)]);
-  return [...names];
-});
+const targetSummaries = computed(() => summary.value?.by_target || []);
 function isBudgetTransaction(item: SavingsTransaction) { return item.category_scope === 'budget_payment'; }
+function targetName(targetId?: number | string | null) {
+  return events.value.find((event) => event.id === Number(targetId))?.name || 'Tanpa Target';
+}
 const filtered = computed(() => transactions.value.filter((item) => {
   const normalized = search.value.trim().toLowerCase();
-  const categoryMatch = categoryFilter.value === 'all'
-    || (categoryFilter.value === 'budget_payment' ? isBudgetTransaction(item) : item.Kategori === categoryFilter.value);
+  const targetMatch = targetFilter.value === 'all' || String(item.target_id) === String(targetFilter.value);
   return (!normalized || item.Keterangan.toLowerCase().includes(normalized))
     && (!fromDate.value || item.tanggal >= fromDate.value)
     && (!toDate.value || item.tanggal <= toDate.value)
     && (ownerFilter.value === 'all' || item.owner === ownerFilter.value)
     && (typeFilter.value === 'all' || (typeFilter.value === 'masuk' ? item.Kredit_Debit > 0 : item.Kredit_Debit < 0))
-    && categoryMatch;
+    && targetMatch;
 }));
 const filteredSummary = computed(() => filtered.value.reduce((result, item) => {
   if (item.Kredit_Debit > 0) result.masuk += item.Kredit_Debit;
@@ -162,6 +162,9 @@ async function refresh() {
     transactions.value = newTransactions;
     localMode.value = isSavingsLocal();
     ensureBudgetSelection();
+    if (!events.value.some((event) => event.id === transactionForm.value.target_id)) {
+      transactionForm.value.target_id = activeEvent.value?.id || events.value[0]?.id || 0;
+    }
     if (detailItemId.value !== null) {
       if (!detailInfo.value) detailItemId.value = null;
       else detailForm.value.total_price = String(detailInfo.value.item.total_price);
@@ -192,12 +195,7 @@ function toggleGroup(id: number) {
 }
 function setTransactionType(type: SavingsType) {
   transactionForm.value.type = type;
-  if (type === 'masuk') {
-    if (transactionForm.value.owner === 'split_50_50') transactionForm.value.owner = 'vian';
-    transactionForm.value.category = 'Umum';
-  } else if (transactionForm.value.category === 'Umum') {
-    transactionForm.value.category = 'Luar Target';
-  }
+  if (type === 'masuk' && transactionForm.value.owner === 'split_50_50') transactionForm.value.owner = 'vian';
 }
 function applyRange(preset: string) {
   range.value = preset;
@@ -212,11 +210,25 @@ function applyRange(preset: string) {
 
 function openTransaction(item?: SavingsTransaction) {
   editingId.value = item?.id_transaksi ?? null;
+  editingTransaction.value = item ?? null;
+  const fallbackTarget = activeEvent.value?.id || events.value[0]?.id || 0;
+  const itemTarget = item?.target_id && events.value.some((event) => event.id === Number(item.target_id))
+    ? Number(item.target_id)
+    : fallbackTarget;
   transactionForm.value = item ? {
-    type: item.Kredit_Debit < 0 ? 'keluar' : 'masuk', owner: item.owner || 'vian', amount: String(Math.abs(item.Kredit_Debit)),
-    date: item.tanggal, category: item.Kategori || (item.Kredit_Debit > 0 ? 'Umum' : 'Luar Target'), description: item.Keterangan,
-  } : { type: 'masuk', owner: 'vian', amount: '', date: today(), category: 'Umum', description: '' };
+    type: (item.Kredit_Debit < 0 ? 'keluar' : 'masuk') as SavingsType,
+    owner: item.owner || 'vian',
+    amount: String(Math.abs(item.Kredit_Debit)),
+    date: item.tanggal,
+    target_id: itemTarget,
+    description: item.Keterangan,
+  } : { type: 'masuk', owner: 'vian', amount: '', date: today(), target_id: fallbackTarget, description: '' };
   modalKind.value = 'transaction';
+}
+function openTargetFromSummary(targetId: number) {
+  const event = events.value.find((row) => row.id === targetId);
+  tab.value = 'budget';
+  if (event) selectEvent(event);
 }
 function openEvent(event?: BudgetEvent) {
   editingId.value = event?.id ?? null;
@@ -324,14 +336,13 @@ async function submitModal() {
   try {
     if (modalKind.value === 'transaction') {
       const amount = number(transactionForm.value.amount);
+      const targetId = Number(transactionForm.value.target_id);
       if (!transactionForm.value.description.trim() || amount <= 0) throw new Error('Isi keterangan dan nominal lebih dari nol.');
-      const targetEvent = events.value.find((row) => row.name === transactionForm.value.category);
+      if (!targetId) throw new Error('Pilih Target Tabungan terlebih dahulu.');
       await tabunganService.saveTransaction({
         id_transaksi: editingId.value ? String(editingId.value) : undefined,
-        type: transactionForm.value.type, owner: transactionForm.value.owner, amount,
+        type: transactionForm.value.type, owner: transactionForm.value.owner, amount, target_id: targetId,
         tanggal: transactionForm.value.date, Keterangan: transactionForm.value.description.trim(),
-        Kategori: transactionForm.value.category,
-        category_scope: transactionForm.value.type === 'masuk' ? 'umum' : targetEvent ? `target:${targetEvent.id}` : 'luar_target',
       });
     } else if (modalKind.value === 'event') {
       const saved = await tabunganService.saveBudgetEvent({
@@ -458,6 +469,29 @@ function splitDetail(item: SavingsTransaction) {
           <div class="reconcile-row"><span>Sudah Terbayar di Budget</span><b>{{ rupiah(summary?.total_actual_budget || 0) }}</b></div>
         </article>
 
+        <section class="per-target-section" aria-labelledby="per-target-heading">
+          <div class="card-title-row"><h3 id="per-target-heading">Ringkasan per Target</h3><span class="soft-badge">{{ targetSummaries.length }} target</span></div>
+          <p v-if="targetSummaries.length === 0" class="empty-state">Belum ada target tabungan.</p>
+          <button v-for="target in targetSummaries" :key="target.target_id" type="button" class="savings-card target-summary-card" :aria-label="`Buka Budget & Target ${target.name}`" @click="openTargetFromSummary(target.target_id)">
+            <header class="target-summary-head">
+              <div class="target-summary-title">
+                <strong>{{ target.name }}</strong>
+                <small>Total Terkumpul {{ rupiah(target.total_terkumpul || 0) }} / {{ rupiah(target.total_target || 0) }}</small>
+              </div>
+              <span class="target-pct-badge">{{ target.persentase_tercapai || 0 }}% tercapai</span>
+            </header>
+            <div class="progress-track target-progress" role="progressbar" :aria-valuenow="target.persentase_tercapai || 0" aria-valuemin="0" aria-valuemax="100" :aria-label="`Progres target ${target.name} ${target.persentase_tercapai || 0} persen`"><span :style="{ width: `${target.persentase_tercapai || 0}%` }"></span></div>
+            <div class="target-metric-grid">
+              <div><span>Saldo Tersisa</span><b>{{ rupiah(target.total_saldo_gabungan || 0) }}</b></div>
+              <div><span>Vian</span><b>{{ rupiah(target.vian?.saldo || 0) }}</b></div>
+              <div><span>Vio</span><b>{{ rupiah(target.vio?.saldo || 0) }}</b></div>
+              <div><span>Terbayar Budget</span><b class="paid-text">{{ rupiah(target.total_actual_budget || 0) }}</b></div>
+              <div><span>Total Target</span><b>{{ rupiah(target.total_target || 0) }}</b></div>
+            </div>
+            <small class="target-progress-note">{{ target.persentase_tercapai || 0 }}% tercapai · butuh {{ rupiah(target.sisa_kebutuhan || 0) }} lagi</small>
+          </button>
+        </section>
+
         <button class="primary-action" type="button" @click="openTransaction()"><i class="bi bi-plus-lg" aria-hidden="true"></i> Catat Transaksi</button>
         <section class="recent-section" aria-labelledby="recent-heading">
           <div class="card-title-row"><h3 id="recent-heading">Transaksi Terbaru</h3><button class="text-action" type="button" @click="tab = 'history'">Lihat semua riwayat <span aria-hidden="true">→</span></button></div>
@@ -469,6 +503,8 @@ function splitDetail(item: SavingsTransaction) {
               <small>{{ item.tanggal }} · {{ item.Kategori }}</small>
               <div class="badge-row">
                 <span v-if="isBudgetTransaction(item)" class="budget-badge">Budget • {{ item.Kategori }}</span>
+                <span v-else class="manual-badge" :class="item.Kredit_Debit < 0 ? 'is-withdrawal' : 'is-income'">{{ item.Kredit_Debit < 0 ? 'Luar Target' : 'Umum' }}</span>
+                <span class="target-badge">{{ targetName(item.target_id) }}</span>
                 <span class="owner-badge" :class="item.owner === 'split_50_50' ? 'is-split' : ''">{{ ownerName(item.owner) }}</span>
               </div>
             </div>
@@ -588,7 +624,7 @@ function splitDetail(item: SavingsTransaction) {
         <div class="filter-groups">
           <label>Pemilik<select v-model="ownerFilter"><option value="all">Semua</option><option value="vian">Vian</option><option value="vio">Vio</option><option value="split_50_50">Bagi Rata</option></select></label>
           <label>Tipe<select v-model="typeFilter"><option value="all">Semua</option><option value="masuk">Masuk</option><option value="keluar">Keluar</option></select></label>
-          <label>Kategori<select v-model="categoryFilter"><option value="all">Semua</option><option value="budget_payment">Budget Payment</option><option v-for="category in categories" :key="category" :value="category">{{ category }}</option></select></label>
+          <label>Target<select v-model="targetFilter"><option value="all">Semua</option><option v-for="event in events" :key="event.id" :value="String(event.id)">{{ event.name }}</option></select></label>
         </div>
         <article class="savings-card filter-summary"><h3>Ringkasan Filter</h3><div><span>Total Masuk</span><b class="income-text">{{ signedRupiah(filteredSummary.masuk) }}</b></div><div><span>Total Keluar</span><b class="expense-text">{{ signedRupiah(-filteredSummary.keluar) }}</b></div><div class="net-row"><span>Selisih Bersih</span><b :class="filteredSummary.masuk - filteredSummary.keluar >= 0 ? 'income-text' : 'expense-text'">{{ signedRupiah(filteredSummary.masuk - filteredSummary.keluar) }}</b></div></article>
         <button class="primary-action" type="button" @click="openTransaction()"><i class="bi bi-plus-lg" aria-hidden="true"></i> Catat Transaksi</button>
@@ -601,6 +637,8 @@ function splitDetail(item: SavingsTransaction) {
               <small>{{ item.tanggal }} · {{ item.Kategori }}</small>
               <div class="badge-row">
                 <span v-if="isBudgetTransaction(item)" class="budget-badge">Budget • {{ item.Kategori }}</span>
+                <span v-else class="manual-badge" :class="item.Kredit_Debit < 0 ? 'is-withdrawal' : 'is-income'">{{ item.Kredit_Debit < 0 ? 'Luar Target' : 'Umum' }}</span>
+                <span class="target-badge">{{ targetName(item.target_id) }}</span>
                 <span class="owner-badge" :class="item.owner === 'split_50_50' ? 'is-split' : ''">{{ ownerName(item.owner) }}</span>
               </div>
               <small v-if="item.owner === 'split_50_50' && item.Kredit_Debit < 0" class="split-detail">{{ splitDetail(item) }}</small>
@@ -627,6 +665,7 @@ function splitDetail(item: SavingsTransaction) {
               <span class="status-chip" :class="'status-' + detailItem.status"><i class="bi" :class="statusIcon(detailItem.status)" aria-hidden="true"></i>{{ statusLabel(detailItem.status) }}</span>
             </div>
             <p class="detail-subtitle">{{ detailInfo.event.name }} · {{ detailInfo.sub.name }} · {{ detailInfo.group.name }}</p>
+            <p class="detail-target-readonly"><span>Target Tabungan</span><b>{{ detailInfo.event.name }}</b></p>
           </div>
           <button type="button" class="sheet-close" aria-label="Tutup detail item" :disabled="busy" @click="closeDetail"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
         </header>
@@ -689,11 +728,24 @@ function splitDetail(item: SavingsTransaction) {
         <div v-if="actionError" class="alert alert-danger py-2" role="alert">{{ actionError }}</div>
         <form class="sheet-form" @submit.prevent="submitModal">
           <template v-if="modalKind === 'transaction'">
-            <label>Tipe Transaksi<span class="segmented-field"><button type="button" :aria-pressed="transactionForm.type === 'masuk'" class="income-segment" @click="setTransactionType('masuk')">↙ Masuk</button><button type="button" :aria-pressed="transactionForm.type === 'keluar'" class="expense-segment" @click="setTransactionType('keluar')">↗ Keluar</button></span><small>{{ transactionForm.type === 'masuk' ? 'Uang masuk ke tabungan bersama (Umum).' : 'Penarikan di luar target/pos menurunkan Total Terkumpul.' }}</small></label>
+            <label>Tipe Transaksi<span class="segmented-field"><button type="button" :aria-pressed="transactionForm.type === 'masuk'" class="income-segment" @click="setTransactionType('masuk')">↙ Masuk</button><button type="button" :aria-pressed="transactionForm.type === 'keluar'" class="expense-segment" @click="setTransactionType('keluar')">↗ Keluar</button></span><small>{{ transactionForm.type === 'masuk' ? 'Uang masuk disimpan ke kantong Target Tabungan yang dipilih.' : 'Penarikan di luar target/pos menurunkan Total Terkumpul pada target sumber.' }}</small></label>
+            <label>Target Tabungan
+              <template v-if="editingTransaction && isBudgetTransaction(editingTransaction)">
+                <input :value="targetName(editingTransaction.target_id)" type="text" readonly aria-readonly="true">
+                <small>Target terikat ke item budget dan hanya dapat diubah melalui detail item budget.</small>
+              </template>
+              <template v-else>
+                <select v-model.number="transactionForm.target_id" required>
+                  <option :value="0" disabled>Pilih target tabungan…</option>
+                  <option v-for="event in events" :key="event.id" :value="event.id">{{ event.name }}</option>
+                </select>
+                <small>Wajib dipilih agar saldo tercatat di kantong target yang tepat.</small>
+              </template>
+            </label>
             <label>Pemilik / Aturan Beban<span class="segmented-field owner-segment"><button type="button" :aria-pressed="transactionForm.owner === 'vian'" @click="transactionForm.owner = 'vian'">Vian</button><button type="button" :aria-pressed="transactionForm.owner === 'vio'" @click="transactionForm.owner = 'vio'">Vio</button><button v-if="transactionForm.type === 'keluar'" type="button" :aria-pressed="transactionForm.owner === 'split_50_50'" @click="transactionForm.owner = 'split_50_50'">Bagi Rata 50/50</button></span><small v-if="transactionForm.owner === 'split_50_50'">Memotong saldo Vian 50% &amp; Vio 50%.</small></label>
             <label>Nominal<div class="money-input"><span>Rp</span><input v-model="transactionForm.amount" type="number" inputmode="numeric" min="1" step="1" placeholder="1.000.000" required></div></label>
             <p v-if="transactionForm.type === 'keluar' && transactionForm.owner === 'split_50_50'" class="split-preview" aria-live="polite">Vian −{{ rupiah(Math.floor((number(transactionForm.amount) || 0) / 2)) }} · Vio −{{ rupiah(Math.ceil((number(transactionForm.amount) || 0) / 2)) }}</p>
-            <div class="form-columns"><label>Tanggal<input v-model="transactionForm.date" type="date" required></label><label>Kategori<select v-model="transactionForm.category"><option v-if="transactionForm.type === 'masuk'" value="Umum">Umum</option><template v-else><option value="Luar Target">Luar Target</option><option v-for="event in events" :key="event.id" :value="event.name">{{ event.name }}</option></template></select></label></div>
+            <div class="form-columns"><label>Tanggal<input v-model="transactionForm.date" type="date" required></label><label>Kategori<span class="readonly-field">{{ transactionForm.type === 'masuk' ? 'Umum' : 'Luar Target' }}</span></label></div>
             <label>Keterangan<input v-model="transactionForm.description" type="text" placeholder="Contoh: Gaji bulanan atau tarik tunai" required></label>
           </template>
           <template v-else-if="modalKind === 'event'"><label>Nama event / target<input v-model="eventForm.name" type="text" placeholder="Contoh: Lamaran" maxlength="100" required></label><label>Deskripsi<textarea v-model="eventForm.description" rows="3" placeholder="Catatan untuk event ini"></textarea></label></template>
@@ -734,6 +786,16 @@ function splitDetail(item: SavingsTransaction) {
 .savings-overlay{position:fixed;inset:0;z-index:1100;background:#11182780;display:flex;align-items:flex-end;justify-content:center;padding:0}.savings-sheet,.confirm-sheet{width:min(100%,540px);max-height:min(92dvh,900px);overflow:auto;background:#fff;border-radius:24px 24px 0 0;padding:10px 18px max(20px,env(safe-area-inset-bottom));box-shadow:0 -10px 40px #11182722}.sheet-handle{height:4px;width:40px;border-radius:99px;background:#d1d5db;margin:2px auto 12px}.sheet-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:15px}.sheet-header h2,.confirm-sheet h2{font-size:19px;font-weight:700;margin:0}.sheet-header button,.sheet-close{width:40px;height:40px;border:1px solid #e5e7eb;background:white;border-radius:10px;flex:none}.sheet-form{display:flex;flex-direction:column;gap:14px}.sheet-form>label,.sheet-form .form-columns>label{display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600;color:#111827}.sheet-form input,.sheet-form select,.sheet-form textarea{width:100%;min-height:46px;border:1px solid #e5e7eb;border-radius:11px;padding:10px 12px;background:#fff;color:#111827;font-size:16px;min-width:0}.sheet-form textarea{resize:vertical}.sheet-form small{font-size:11px;font-weight:400;color:#6b7280}.money-input{display:flex;align-items:center;border:1px solid #e5e7eb;border-radius:11px;padding-left:12px}.money-input span{color:#6b7280}.money-input input{border:0;font-size:19px;font-weight:650;font-variant-numeric:tabular-nums}.segmented-field{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.segmented-field button{min-height:44px;border:1px solid #e5e7eb;background:white;border-radius:10px;color:#6b7280;font-size:12px;font-weight:600}.segmented-field button[aria-pressed=true]{border-color:#c4b5fd;background:#f5f3ff;color:#5b21b6}.segmented-field .income-segment[aria-pressed=true]{border-color:#15803d;background:#e8f8ee;color:#15803d}.segmented-field .expense-segment[aria-pressed=true]{border-color:#dc2626;background:#fee2e2;color:#dc2626}.owner-segment{grid-template-columns:repeat(3,minmax(0,1fr))}.owner-segment button{padding:5px}.sheet-actions{display:grid;grid-template-columns:1fr 1fr;gap:9px;padding-top:5px}.sheet-actions .primary-action{width:100%}.confirm-overlay{z-index:1300;align-items:center;padding:16px}.modal-overlay{z-index:1200}.confirm-sheet{width:min(100%,420px);border-radius:18px;padding:20px}.confirm-sheet p{font-size:13px;color:#6b7280;margin:12px 0 20px}.confirm-sheet .sheet-actions .outline-action,.confirm-sheet .sheet-actions .danger-action{width:100%}.split-preview{background:#fef3c7;color:#92400e;padding:10px;border-radius:10px;font-size:12px;margin:0}.form-context{margin:0;padding:10px 12px;background:#f9fafb;border:1px solid #e5e7eb;border-radius:10px;font-size:12px;color:#6b7280}.payment-form-note{display:flex;gap:8px;align-items:flex-start;margin:0;padding:11px 12px;border-radius:11px;background:#efeaFE;border:1px solid #c4b5fd;color:#5b21b6;font-size:12px;line-height:1.45}.payment-form-note i{flex:none;margin-top:2px}
 .event-pills,.subevent-pills{display:flex;align-items:center;gap:8px;overflow-x:auto;padding:2px 1px 4px;scrollbar-width:none}.event-pills::-webkit-scrollbar,.subevent-pills::-webkit-scrollbar{display:none}.event-pill,.subevent-pill,.add-event-pill,.add-subevent-pill{flex:none;min-height:40px;padding:8px 16px;border-radius:999px;font-size:12px;font-weight:600;display:inline-flex;align-items:center;gap:5px;border:1px solid #e5e7eb;background:#fff;color:#374151;transition:background .15s,border-color .15s}.event-pill.active{background:#7c3aed;border-color:#7c3aed;color:#fff}.subevent-pill.active{background:#efeafe;border-color:#c4b5fd;color:#5b21b6}.add-event-pill,.add-subevent-pill{border-style:dashed;color:#6d28d9;background:#fff}.event-summary-card{display:flex;flex-direction:column;gap:14px}.event-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}.event-head-text{min-width:0}.event-head h3{font-size:17px;font-weight:700;margin:0}.event-head p{margin:4px 0 0;color:#6b7280;font-size:11px;line-height:1.4}.event-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.metric-block{display:flex;flex-direction:column;gap:3px;min-width:0}.metric-block span{font-size:11px;color:#6b7280;font-weight:600}.metric-block strong{font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.metric-block .paid-figure{color:#15803d}.metric-block small{font-size:11px;color:#6b7280;font-variant-numeric:tabular-nums}.event-progress{display:flex;flex-direction:column;gap:10px}.progress-track span{background:#7c3aed}.event-progress-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.event-progress-foot small{font-size:10px;color:#6b7280}.checklist-badge{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:999px;background:#efeafe;color:#6d28d9;font-size:10px;font-weight:700}.subevent-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid #e5e7eb;border-radius:12px;background:#f9fafb}.subevent-toolbar>span{font-size:11px;color:#6b7280;min-width:0}.subevent-toolbar strong{color:#111827;font-size:12px}.group-list{display:flex;flex-direction:column;gap:12px}.group-section{display:flex;flex-direction:column;gap:0}.group-head{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid #e5e7eb;border-radius:12px;background:#f9fafb}.group-toggle{display:flex;align-items:center;gap:7px;flex:1;min-width:0;border:0;background:transparent;padding:4px 0;text-align:left;color:#111827}.group-toggle>i{color:#6b7280;flex:none}.group-name{font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}.group-meta{font-size:10px;color:#6b7280;font-variant-numeric:tabular-nums;white-space:nowrap;flex:none}.group-actions{gap:4px;flex:none}.group-actions button{width:34px;height:34px}.group-body{display:flex;flex-direction:column;gap:10px;padding-top:10px}.budget-item-card{border:1px solid #e5e7eb;border-radius:14px;background:#fff;padding:12px;display:flex;flex-direction:column;gap:8px;cursor:pointer;transition:background .15s,border-color .15s;outline:none}.budget-item-card:hover,.budget-item-card:focus-visible{border-color:#c4b5fd;background:#fcfbff}.item-row1{display:flex;align-items:center;gap:8px;min-width:0}.status-icon{width:24px;height:24px;border-radius:999px;display:grid;place-items:center;flex:none;font-size:13px}.item-name{font-size:14px;font-weight:600;color:#111827;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}.item-price{font-size:14px;font-weight:700;color:#111827;font-variant-numeric:tabular-nums;white-space:nowrap;flex:none;display:inline-flex;align-items:baseline;gap:4px}.item-price small{font-size:10px;font-weight:600;color:#6d28d9}.item-price.muted{color:#9ca3af}.item-row2{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding-left:32px}.status-chip{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:999px;font-size:10px;font-weight:700;white-space:nowrap}.status-chip i{font-size:11px}.status-paid{background:#e8f8ee;color:#15803d}.status-dp{background:#fef3c7;color:#b45309}.status-unpaid{background:#f3f4f6;color:#4b5563}.status-self_free{background:#efeafe;color:#6d28d9}.item-notes{font-size:11px;color:#6b7280;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:170px}.actual-chip{display:inline-flex;align-items:center;padding:3px 7px;border-radius:999px;background:#f3f4f6;color:#4b5563;font-size:10px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}.inline-add{align-self:flex-start;border:0;background:transparent;color:#6d28d9;font-size:12px;font-weight:600;padding:8px 4px;display:inline-flex;align-items:center;gap:5px}.budget-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.budget-actions .primary-action{width:100%}.card-empty{margin:0}.empty-card{padding:18px;display:flex;flex-direction:column;gap:12px;align-items:flex-start}.info-banner{display:flex;gap:10px;align-items:flex-start;background:#efeaFE;border:1px solid #c4b5fd;border-radius:13px;padding:13px;color:#5b21b6;font-size:12px;line-height:1.5}.info-banner i{font-size:17px;flex:none}
 .detail-overlay{z-index:1150}.detail-sheet{display:flex;flex-direction:column;padding-bottom:0}.detail-header{align-items:flex-start;padding-bottom:12px;border-bottom:1px solid #e5e7eb;gap:10px}.detail-heading{min-width:0}.detail-title-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.detail-title-row h2{font-size:20px;font-weight:700;margin:0}.detail-subtitle{margin:5px 0 0;font-size:11px;color:#6b7280}.detail-body{padding:16px 0;display:flex;flex-direction:column;gap:16px}.detail-summary{background:#f5f3ff;border:1px solid #c4b5fd;border-radius:16px;padding:16px;display:flex;flex-direction:column;gap:13px}.detail-price-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.detail-price-row label{font-size:12px;color:#5b21b6;font-weight:600}.detail-price-edit{display:flex;align-items:center;gap:5px;background:#fff;border:1px solid #c4b5fd;border-radius:10px;padding:5px 10px;min-width:155px}.detail-price-edit span{font-size:13px;color:#6b7280;font-weight:600}.detail-price-edit input{border:0;outline:0;width:100%;min-width:0;font-size:19px;font-weight:700;color:#111827;font-variant-numeric:tabular-nums;background:transparent;padding:2px 0}.detail-split{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;border-top:1px solid #c4b5fd;padding-top:12px}.detail-split>div{display:flex;flex-direction:column;gap:3px}.detail-split span{font-size:11px;color:#5b21b6;font-weight:600}.detail-split strong{font-size:15px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.detail-progress{display:flex;flex-direction:column;gap:6px}.detail-track{background:#ddd6fe}.detail-track .paid-progress{background:#15803d}.detail-progress p{margin:0;font-size:11px;color:#6b7280}.detail-fields{display:flex;flex-direction:column;gap:12px}.detail-fields label{display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600;color:#111827}.detail-fields input{min-height:46px;border:1px solid #e5e7eb;border-radius:11px;padding:10px 12px;font-size:16px;color:#111827;background:#fff;min-width:0}.detail-hint{display:flex;align-items:center;gap:7px;padding:9px 11px;border-radius:10px;background:#efeafe;color:#5b21b6;font-size:11px;font-weight:500}.payment-section{border-top:1px solid #e5e7eb;padding-top:14px;display:flex;flex-direction:column;gap:11px}.payment-head{display:flex;align-items:center;justify-content:space-between;gap:10px}.payment-head h3{margin:0;font-size:14px;font-weight:700}.add-pay-btn{display:inline-flex;align-items:center;gap:5px;min-height:38px;padding:6px 13px;border-radius:999px;border:1px solid #c4b5fd;background:#efeafe;color:#5b21b6;font-size:12px;font-weight:600}.payment-card{display:flex;align-items:center;justify-content:space-between;gap:10px;border:1px solid #e5e7eb;border-radius:12px;padding:10px 11px;background:#fff}.payment-main{display:flex;flex-direction:column;gap:5px;min-width:0}.payment-top{display:flex;align-items:center;gap:7px;flex-wrap:wrap}.owner-pill{display:inline-flex;align-items:center;padding:3px 8px;border-radius:999px;background:#efeafe;color:#6d28d9;font-size:10px;font-weight:700}.payment-date{font-size:10px;color:#6b7280;font-variant-numeric:tabular-nums}.payment-note{font-size:11px;color:#374151;overflow-wrap:anywhere}.payment-side{display:flex;flex-direction:column;align-items:flex-end;gap:5px;flex:none}.payment-side>strong{font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap}.payment-side .row-actions{gap:4px}.payment-side .row-actions button{width:34px;height:34px}.payment-info{margin:0;font-size:11px;line-height:1.5;color:#6b7280}.detail-footer{position:sticky;bottom:0;display:flex;align-items:center;gap:10px;padding:12px 0 max(16px,env(safe-area-inset-bottom));border-top:1px solid #e5e7eb;background:#fff}.danger-text-btn{border:0;background:transparent;color:#dc2626;font-size:12px;font-weight:600;padding:10px 6px;min-height:46px;white-space:nowrap}.detail-footer .primary-action{flex:1;width:auto}.savings-page button:focus-visible,.savings-page input:focus-visible,.savings-page select:focus-visible,.savings-page textarea:focus-visible{outline:2px solid #7c3aed;outline-offset:2px}
+.manual-badge,.target-badge{display:inline-flex;align-items:center;border-radius:999px;padding:4px 8px;font-size:10px;font-weight:600;white-space:nowrap}
+.manual-badge.is-withdrawal{background:#fff7ed;color:#c2410c}.manual-badge.is-income{background:#ecfdf5;color:#047857}
+.target-badge{background:#f3f4f6;color:#4b5563}
+.per-target-section{display:flex;flex-direction:column;gap:10px}
+.per-target-section .card-title-row h3{font-size:15px;font-weight:650;margin:0}
+.target-summary-card{display:flex;flex-direction:column;gap:10px;width:100%;text-align:left;font:inherit;color:#111827;cursor:pointer;transition:border-color .15s,box-shadow .15s,transform .15s}
+.target-summary-card:hover,.target-summary-card:focus-visible{border-color:#c4b5fd;box-shadow:0 4px 14px #7c3aed14}
+.target-summary-card:active{transform:translateY(1px)}
+.target-summary-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}.target-summary-title{display:flex;flex-direction:column;gap:3px;min-width:0}.target-summary-title strong{font-size:15px;font-weight:700}.target-summary-title small{font-size:11px;color:#6b7280;font-variant-numeric:tabular-nums}.target-pct-badge{flex:none;display:inline-flex;align-items:center;border-radius:999px;background:#efeafe;color:#5b21b6;padding:4px 9px;font-size:10px;font-weight:700;white-space:nowrap}.target-progress{height:6px}.target-progress span{background:#7c3aed}.target-metric-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px}.target-metric-grid>div{display:flex;flex-direction:column;gap:2px;min-width:0}.target-metric-grid span{font-size:10px;color:#6b7280;font-weight:600}.target-metric-grid b{font-size:12px;font-weight:700;color:#111827;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.target-metric-grid .paid-text{color:#15803d}.target-metric-grid>div:last-child:nth-child(odd){grid-column:1/-1}.target-progress-note{font-size:11px;color:#6b7280;font-variant-numeric:tabular-nums}
+.readonly-field{display:flex;align-items:center;min-height:46px;border:1px solid #e5e7eb;border-radius:11px;padding:10px 12px;background:#f9fafb;color:#4b5563;font-size:14px;font-weight:500}.detail-target-readonly{display:flex;align-items:center;gap:6px;margin:7px 0 0;font-size:11px;color:#6b7280}.detail-target-readonly b{color:#5b21b6;font-weight:700}
 @media(min-width:700px){.savings-page{padding:24px}.savings-content{gap:16px}.savings-hero{padding:20px}.transaction-card{padding:14px}.savings-overlay{align-items:center;padding:16px}.savings-sheet{border-radius:20px;padding:18px 22px 22px}.sheet-handle{display:none}.detail-footer{padding-bottom:14px}}
 @media(max-width:390px){.savings-page{padding:13px}.savings-card{padding:13px}.partner-card{padding:11px}.partner-total{font-size:16px}.partner-line{font-size:10px}.partner-line b{font-size:10px}.transaction-card{gap:7px;padding:10px}.transaction-symbol{width:34px;height:34px}.transaction-side>b{font-size:11px}.filter-groups{grid-template-columns:1fr}.savings-tabs button{font-size:11px;padding:0 3px}.group-meta{font-size:9px}.group-head{padding:7px 8px}.item-row2{padding-left:0}.detail-price-edit{min-width:0;flex:1}.payment-card{align-items:flex-start;flex-direction:column}.payment-side{align-items:flex-start;flex-direction:row;width:100%;justify-content:space-between}.event-metrics{gap:8px}.metric-block strong{font-size:16px}}
 @media(prefers-reduced-motion:reduce){.progress-track span,.primary-action,.outline-action,.budget-item-card{transition:none}}

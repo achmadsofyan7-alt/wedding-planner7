@@ -35,6 +35,7 @@ type Transaksi struct {
 	KreditDebit   float64 `json:"Kredit_Debit"`
 	Owner         string  `json:"owner"`
 	CategoryScope string  `json:"category_scope"`
+	TargetID      *int64  `json:"target_id"`
 }
 
 type SavingsTarget struct {

@@ -174,6 +174,12 @@ func Dispatcher(w http.ResponseWriter, r *http.Request) {
 
 	case "addTransaksi":
 		idUser := ParseInt64(payload["id_user"])
+		if idUser > 0 {
+			if err := ensureBudgetDefaults(idUser); err != nil {
+				SendJSON(w, http.StatusOK, models.APIResponse{Status: "error", Message: err.Error()})
+				return
+			}
+		}
 		tgl, _ := payload["tanggal"].(string)
 		ket, _ := payload["Keterangan"].(string)
 		if ket == "" {
