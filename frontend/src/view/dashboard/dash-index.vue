@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, inject, computed, onMounted } from 'vue';
 import { authService, rencanaService, TamuServices, pengantinService, RencanaItem, Pengantin, User } from '../../services/api';
-import { tabunganService, type BudgetEvent, type SavingsSummary, type SavingsTransaction } from '../../services/tabunganService';
+import { tabunganService, type SavingsSummary, type SavingsTransaction } from '../../services/tabunganService';
 
 const user = ref<User>(authService.getUser() || { name: 'Pengantin', role: 'Calon Pengantin', username: 'user', id_user: '' });
 
@@ -98,9 +98,7 @@ const fetchWeddingProfile = async () => {
 };
 
 const savingsSummary = ref<SavingsSummary | null>(null);
-const savingsTargets = ref<BudgetEvent[]>([]);
 const savingsTransactions = ref<SavingsTransaction[]>([]);
-const selectedTarget = ref<string>('all');
 const isLoadingTransaksi = ref(true);
 const errorTransaksi = ref('');
 
@@ -116,11 +114,8 @@ const isLoadingTamu = ref(true);
 
 const errorRencana = ref('');
 
-const scopedTransactions = computed(() => selectedTarget.value === 'all'
-  ? savingsTransactions.value
-  : savingsTransactions.value.filter((item) => String(item.target_id) === String(selectedTarget.value)));
-const transaksiTerakhir = computed(() => scopedTransactions.value.slice(0, 4));
-const jumlahTransaksi = computed(() => scopedTransactions.value.length);
+const transaksiTerakhir = computed(() => savingsTransactions.value.slice(0, 4));
+const jumlahTransaksi = computed(() => savingsTransactions.value.length);
 const totalSaldo = computed(() => savingsSummary.value?.total_saldo_gabungan || 0);
 const totalDebit = computed(() => savingsSummary.value?.total_masuk || 0);
 const totalKredit = computed(() => savingsSummary.value?.total_keluar || 0);
@@ -232,7 +227,6 @@ const formatRupiah = (value: number | string) => {
 const normKonfirmasi = (v: unknown): string => String(v ?? '').trim().toLowerCase();
 const normStatus = (v: unknown): string => String(v ?? '').trim().toLowerCase();
 
-const targetStorageKey = () => `wedding-planner-dashboard-target:${getActiveUid() || 'shared'}`;
 let summaryRequestId = 0;
 
 const fetchSavingsSummary = async (showLoading = true) => {
@@ -240,8 +234,7 @@ const fetchSavingsSummary = async (showLoading = true) => {
   if (showLoading) isLoadingTransaksi.value = true;
   errorTransaksi.value = '';
   try {
-    const scope = selectedTarget.value === 'all' ? null : selectedTarget.value;
-    const data = await tabunganService.getSummary(scope);
+    const data = await tabunganService.getSummary();
     if (requestId === summaryRequestId) savingsSummary.value = data;
   } catch (error) {
     console.error('Gagal memuat ringkasan tabungan:', error);
@@ -255,32 +248,14 @@ const fetchTabungan = async () => {
   isLoadingTransaksi.value = true;
   errorTransaksi.value = '';
   try {
-    const [events, transactions] = await Promise.all([
-      tabunganService.getBudgetEvents(),
-      tabunganService.getTransactions(),
-    ]);
-    savingsTargets.value = events;
+    const transactions = await tabunganService.getTransactions();
     savingsTransactions.value = transactions;
-    let saved = 'all';
-    try { saved = localStorage.getItem(targetStorageKey()) || 'all'; } catch { /* abaikan storage penuh/private */ }
-    if (saved !== 'all' && events.some((event) => String(event.id) === saved)) {
-      selectedTarget.value = saved;
-    } else if (selectedTarget.value !== 'all' && !events.some((event) => String(event.id) === selectedTarget.value)) {
-      selectedTarget.value = 'all';
-    }
     await fetchSavingsSummary(false);
   } catch (error) {
     console.error('Gagal memuat tabungan:', error);
     errorTransaksi.value = 'Gagal memuat ringkasan tabungan.';
     isLoadingTransaksi.value = false;
   }
-};
-
-const selectTarget = async (value: string) => {
-  if (selectedTarget.value === value) return;
-  selectedTarget.value = value;
-  try { localStorage.setItem(targetStorageKey(), value); } catch { /* abaikan storage penuh/private */ }
-  await fetchSavingsSummary();
 };
 
 const fetchRencana = async () => {
@@ -363,30 +338,11 @@ onMounted(async () => {
           <h2 id="dash-savings-heading" class="h5 fw-bold mb-1 text-dark">
             <i class="bi bi-wallet2 text-primary me-2" aria-hidden="true"></i>Ringkasan Tabungan
           </h2>
-          <small class="text-secondary">Pilih target untuk melihat saldo dan progres tiap kantong tabungan.</small>
+          <small class="text-secondary">Ringkasan keseluruhan saldo dan progres tabungan Vian &amp; Vio.</small>
         </div>
         <router-link to="/dashboard/transaksi" class="btn btn-sm btn-outline-primary px-3 align-self-start align-self-sm-center">
           Kelola Tabungan
         </router-link>
-      </div>
-
-      <div class="dash-target-pills mb-3" role="group" aria-label="Pilih Target Tabungan">
-        <button
-          type="button"
-          class="dash-target-pill"
-          :class="{ active: selectedTarget === 'all' }"
-          :aria-pressed="selectedTarget === 'all'"
-          @click="selectTarget('all')"
-        >Semua Target</button>
-        <button
-          v-for="event in savingsTargets"
-          :key="event.id"
-          type="button"
-          class="dash-target-pill"
-          :class="{ active: selectedTarget === String(event.id) }"
-          :aria-pressed="selectedTarget === String(event.id)"
-          @click="selectTarget(String(event.id))"
-        >{{ event.name }}</button>
       </div>
 
       <div v-if="errorTransaksi" class="alert alert-danger py-2 px-3 small d-flex justify-content-between align-items-center gap-2" role="alert">
@@ -747,43 +703,6 @@ onMounted(async () => {
 
 .dash-savings-section {
   border-color: #e4dcfb;
-}
-
-.dash-target-pills {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  overflow-x: auto;
-  padding: 2px 1px 4px;
-  scrollbar-width: none;
-}
-
-.dash-target-pills::-webkit-scrollbar {
-  display: none;
-}
-
-.dash-target-pill {
-  flex: none;
-  border: 1px solid #e4e4e7;
-  background: #ffffff;
-  color: #52525b;
-  border-radius: 999px;
-  padding: 0.45rem 0.85rem;
-  font-size: 0.78rem;
-  font-weight: 600;
-  line-height: 1.2;
-  transition: background 0.15s, border-color 0.15s, color 0.15s;
-}
-
-.dash-target-pill.active {
-  background: #7c3aed;
-  border-color: #7c3aed;
-  color: #ffffff;
-}
-
-.dash-target-pill:focus-visible {
-  outline: 2px solid #7c3aed;
-  outline-offset: 2px;
 }
 
 .dash-saving-box {

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useDialogA11y } from '../../composables/useDialogA11y';
+import { authService } from '../../services/api';
 import {
   tabunganService, isSavingsLocal,
   type BudgetEvent, type BudgetGroup, type BudgetPayment, type BudgetStatus, type BudgetSubEvent,
@@ -112,9 +113,14 @@ const modalTitle = computed(() => {
   }
 });
 
-const targetTotal = computed(() => events.value.reduce((sum, event) => sum + event.total_price, 0));
-const recent = computed(() => transactions.value.slice(0, 3));
-const targetSummaries = computed(() => summary.value?.by_target || []);
+const summaryTarget = ref<string>('all');
+const summaryLoading = ref(false);
+let summaryRequestId = 0;
+const summaryStorageKey = () => `wedding-planner-savings-target:${authService.getUser()?.id_user ?? authService.getUser()?.id ?? 'shared'}`;
+const scopedTransactions = computed(() => summaryTarget.value === 'all'
+  ? transactions.value
+  : transactions.value.filter((item) => String(item.target_id) === String(summaryTarget.value)));
+const recent = computed(() => scopedTransactions.value.slice(0, 3));
 function isBudgetTransaction(item: SavingsTransaction) { return item.category_scope === 'budget_payment'; }
 function targetName(targetId?: number | string | null) {
   return events.value.find((event) => event.id === Number(targetId))?.name || 'Tanpa Target';
@@ -151,15 +157,44 @@ function ensureBudgetSelection() {
   }
 }
 
+async function loadSummary(showLoading = true) {
+  const requestId = ++summaryRequestId;
+  if (showLoading) summaryLoading.value = true;
+  pageError.value = '';
+  try {
+    const scope = summaryTarget.value === 'all' ? null : summaryTarget.value;
+    const newSummary = await tabunganService.getSummary(scope);
+    if (requestId === summaryRequestId) summary.value = newSummary;
+  } catch (error: any) {
+    if (requestId === summaryRequestId) pageError.value = error?.message || 'Ringkasan tabungan belum dapat dimuat.';
+  } finally {
+    if (requestId === summaryRequestId) summaryLoading.value = false;
+  }
+}
+
+async function selectSummaryTarget(value: string) {
+  if (summaryTarget.value === value) return;
+  summaryTarget.value = value;
+  try { localStorage.setItem(summaryStorageKey(), value); } catch { /* abaikan storage penuh/private */ }
+  await loadSummary();
+}
+
 async function refresh() {
   pageError.value = '';
   try {
-    const [newSummary, newEvents, newTransactions] = await Promise.all([
-      tabunganService.getSummary(), tabunganService.getBudgetEvents(), tabunganService.getTransactions(),
+    const [newEvents, newTransactions] = await Promise.all([
+      tabunganService.getBudgetEvents(), tabunganService.getTransactions(),
     ]);
-    summary.value = newSummary;
     events.value = newEvents;
     transactions.value = newTransactions;
+    let saved = summaryTarget.value;
+    try {
+      const stored = localStorage.getItem(summaryStorageKey());
+      if (stored) saved = stored;
+    } catch { /* abaikan storage penuh/private */ }
+    if (saved !== 'all' && !newEvents.some((event) => String(event.id) === saved)) saved = 'all';
+    summaryTarget.value = saved;
+    try { localStorage.setItem(summaryStorageKey(), saved); } catch { /* abaikan storage penuh/private */ }
     localMode.value = isSavingsLocal();
     ensureBudgetSelection();
     if (!events.value.some((event) => event.id === transactionForm.value.target_id)) {
@@ -169,6 +204,7 @@ async function refresh() {
       if (!detailInfo.value) detailItemId.value = null;
       else detailForm.value.total_price = String(detailInfo.value.item.total_price);
     }
+    await loadSummary(false);
   } catch (error: any) {
     pageError.value = error?.message || 'Data tabungan belum dapat dimuat.';
   } finally { loading.value = false; }
@@ -208,10 +244,22 @@ function applyRange(preset: string) {
   if (preset === 'custom') { fromDate.value ||= today(); toDate.value ||= today(); }
 }
 
+function preferredTransactionTargetId() {
+  if (tab.value === 'summary' && summaryTarget.value !== 'all') {
+    const id = Number(summaryTarget.value);
+    if (events.value.some((event) => event.id === id)) return id;
+  }
+  if (tab.value === 'history' && targetFilter.value !== 'all') {
+    const id = Number(targetFilter.value);
+    if (events.value.some((event) => event.id === id)) return id;
+  }
+  return activeEvent.value?.id || events.value[0]?.id || 0;
+}
+
 function openTransaction(item?: SavingsTransaction) {
   editingId.value = item?.id_transaksi ?? null;
   editingTransaction.value = item ?? null;
-  const fallbackTarget = activeEvent.value?.id || events.value[0]?.id || 0;
+  const fallbackTarget = preferredTransactionTargetId();
   const itemTarget = item?.target_id && events.value.some((event) => event.id === Number(item.target_id))
     ? Number(item.target_id)
     : fallbackTarget;
@@ -224,11 +272,6 @@ function openTransaction(item?: SavingsTransaction) {
     description: item.Keterangan,
   } : { type: 'masuk', owner: 'vian', amount: '', date: today(), target_id: fallbackTarget, description: '' };
   modalKind.value = 'transaction';
-}
-function openTargetFromSummary(targetId: number) {
-  const event = events.value.find((row) => row.id === targetId);
-  tab.value = 'budget';
-  if (event) selectEvent(event);
 }
 function openEvent(event?: BudgetEvent) {
   editingId.value = event?.id ?? null;
@@ -445,7 +488,12 @@ function splitDetail(item: SavingsTransaction) {
         <button type="button" role="tab" :aria-selected="tab === 'history'" @click="tab = 'history'">Riwayat</button>
       </nav>
 
-      <section v-if="tab === 'summary'" class="savings-content" role="tabpanel">
+      <section v-if="tab === 'summary'" class="savings-content" :class="{ 'is-refreshing': summaryLoading }" role="tabpanel" :aria-busy="summaryLoading">
+        <nav class="event-pills summary-target-pills" aria-label="Pilih Target Tabungan">
+          <button type="button" class="event-pill" :class="{ active: summaryTarget === 'all' }" :aria-pressed="summaryTarget === 'all'" @click="selectSummaryTarget('all')">Semua Target</button>
+          <button v-for="event in events" :key="event.id" type="button" class="event-pill" :class="{ active: summaryTarget === String(event.id) }" :aria-pressed="summaryTarget === String(event.id)" @click="selectSummaryTarget(String(event.id))">{{ event.name }}</button>
+        </nav>
+
         <article class="savings-card savings-hero">
           <span class="eyebrow">Total Saldo Gabungan</span>
           <strong class="money-large">{{ rupiah(summary?.total_saldo_gabungan || 0) }}</strong>
@@ -462,35 +510,12 @@ function splitDetail(item: SavingsTransaction) {
 
         <article class="savings-card progress-card">
           <div class="card-title-row"><h3>Total Terkumpul</h3><span class="soft-badge">Dana bersama</span></div>
-          <strong class="progress-amount">{{ rupiah(summary?.total_terkumpul || 0) }} <span>/ {{ rupiah(targetTotal) }}</span></strong>
+          <strong class="progress-amount">{{ rupiah(summary?.total_terkumpul || 0) }} <span>/ {{ rupiah(summary?.total_target || 0) }}</span></strong>
           <div class="progress-track" role="progressbar" :aria-valuenow="summary?.persentase_tercapai || 0" aria-valuemin="0" aria-valuemax="100" :aria-label="`Progres tabungan ${summary?.persentase_tercapai || 0} persen`"><span :style="{ width: `${summary?.persentase_tercapai || 0}%` }"></span></div>
           <p class="progress-copy"><b>{{ summary?.persentase_tercapai || 0 }}% tercapai</b> · butuh {{ rupiah(summary?.sisa_kebutuhan || 0) }} lagi.</p>
           <p class="helper-copy">Pembayaran item budget memotong Saldo pemilik tanpa menurunkan Total Terkumpul. Penarikan di luar target tetap menurunkannya.</p>
           <div class="reconcile-row"><span>Sudah Terbayar di Budget</span><b>{{ rupiah(summary?.total_actual_budget || 0) }}</b></div>
         </article>
-
-        <section class="per-target-section" aria-labelledby="per-target-heading">
-          <div class="card-title-row"><h3 id="per-target-heading">Ringkasan per Target</h3><span class="soft-badge">{{ targetSummaries.length }} target</span></div>
-          <p v-if="targetSummaries.length === 0" class="empty-state">Belum ada target tabungan.</p>
-          <button v-for="target in targetSummaries" :key="target.target_id" type="button" class="savings-card target-summary-card" :aria-label="`Buka Budget & Target ${target.name}`" @click="openTargetFromSummary(target.target_id)">
-            <header class="target-summary-head">
-              <div class="target-summary-title">
-                <strong>{{ target.name }}</strong>
-                <small>Total Terkumpul {{ rupiah(target.total_terkumpul || 0) }} / {{ rupiah(target.total_target || 0) }}</small>
-              </div>
-              <span class="target-pct-badge">{{ target.persentase_tercapai || 0 }}% tercapai</span>
-            </header>
-            <div class="progress-track target-progress" role="progressbar" :aria-valuenow="target.persentase_tercapai || 0" aria-valuemin="0" aria-valuemax="100" :aria-label="`Progres target ${target.name} ${target.persentase_tercapai || 0} persen`"><span :style="{ width: `${target.persentase_tercapai || 0}%` }"></span></div>
-            <div class="target-metric-grid">
-              <div><span>Saldo Tersisa</span><b>{{ rupiah(target.total_saldo_gabungan || 0) }}</b></div>
-              <div><span>Vian</span><b>{{ rupiah(target.vian?.saldo || 0) }}</b></div>
-              <div><span>Vio</span><b>{{ rupiah(target.vio?.saldo || 0) }}</b></div>
-              <div><span>Terbayar Budget</span><b class="paid-text">{{ rupiah(target.total_actual_budget || 0) }}</b></div>
-              <div><span>Total Target</span><b>{{ rupiah(target.total_target || 0) }}</b></div>
-            </div>
-            <small class="target-progress-note">{{ target.persentase_tercapai || 0 }}% tercapai · butuh {{ rupiah(target.sisa_kebutuhan || 0) }} lagi</small>
-          </button>
-        </section>
 
         <button class="primary-action" type="button" @click="openTransaction()"><i class="bi bi-plus-lg" aria-hidden="true"></i> Catat Transaksi</button>
         <section class="recent-section" aria-labelledby="recent-heading">
@@ -789,13 +814,8 @@ function splitDetail(item: SavingsTransaction) {
 .manual-badge,.target-badge{display:inline-flex;align-items:center;border-radius:999px;padding:4px 8px;font-size:10px;font-weight:600;white-space:nowrap}
 .manual-badge.is-withdrawal{background:#fff7ed;color:#c2410c}.manual-badge.is-income{background:#ecfdf5;color:#047857}
 .target-badge{background:#f3f4f6;color:#4b5563}
-.per-target-section{display:flex;flex-direction:column;gap:10px}
-.per-target-section .card-title-row h3{font-size:15px;font-weight:650;margin:0}
-.target-summary-card{display:flex;flex-direction:column;gap:10px;width:100%;text-align:left;font:inherit;color:#111827;cursor:pointer;transition:border-color .15s,box-shadow .15s,transform .15s}
-.target-summary-card:hover,.target-summary-card:focus-visible{border-color:#c4b5fd;box-shadow:0 4px 14px #7c3aed14}
-.target-summary-card:active{transform:translateY(1px)}
-.target-summary-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}.target-summary-title{display:flex;flex-direction:column;gap:3px;min-width:0}.target-summary-title strong{font-size:15px;font-weight:700}.target-summary-title small{font-size:11px;color:#6b7280;font-variant-numeric:tabular-nums}.target-pct-badge{flex:none;display:inline-flex;align-items:center;border-radius:999px;background:#efeafe;color:#5b21b6;padding:4px 9px;font-size:10px;font-weight:700;white-space:nowrap}.target-progress{height:6px}.target-progress span{background:#7c3aed}.target-metric-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px}.target-metric-grid>div{display:flex;flex-direction:column;gap:2px;min-width:0}.target-metric-grid span{font-size:10px;color:#6b7280;font-weight:600}.target-metric-grid b{font-size:12px;font-weight:700;color:#111827;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.target-metric-grid .paid-text{color:#15803d}.target-metric-grid>div:last-child:nth-child(odd){grid-column:1/-1}.target-progress-note{font-size:11px;color:#6b7280;font-variant-numeric:tabular-nums}
 .readonly-field{display:flex;align-items:center;min-height:46px;border:1px solid #e5e7eb;border-radius:11px;padding:10px 12px;background:#f9fafb;color:#4b5563;font-size:14px;font-weight:500}.detail-target-readonly{display:flex;align-items:center;gap:6px;margin:7px 0 0;font-size:11px;color:#6b7280}.detail-target-readonly b{color:#5b21b6;font-weight:700}
+.summary-target-pills{padding-top:0}.is-refreshing .savings-hero,.is-refreshing .partner-card,.is-refreshing .progress-card,.is-refreshing .recent-section{opacity:.65;transition:opacity .15s}
 @media(min-width:700px){.savings-page{padding:24px}.savings-content{gap:16px}.savings-hero{padding:20px}.transaction-card{padding:14px}.savings-overlay{align-items:center;padding:16px}.savings-sheet{border-radius:20px;padding:18px 22px 22px}.sheet-handle{display:none}.detail-footer{padding-bottom:14px}}
 @media(max-width:390px){.savings-page{padding:13px}.savings-card{padding:13px}.partner-card{padding:11px}.partner-total{font-size:16px}.partner-line{font-size:10px}.partner-line b{font-size:10px}.transaction-card{gap:7px;padding:10px}.transaction-symbol{width:34px;height:34px}.transaction-side>b{font-size:11px}.filter-groups{grid-template-columns:1fr}.savings-tabs button{font-size:11px;padding:0 3px}.group-meta{font-size:9px}.group-head{padding:7px 8px}.item-row2{padding-left:0}.detail-price-edit{min-width:0;flex:1}.payment-card{align-items:flex-start;flex-direction:column}.payment-side{align-items:flex-start;flex-direction:row;width:100%;justify-content:space-between}.event-metrics{gap:8px}.metric-block strong{font-size:16px}}
 @media(prefers-reduced-motion:reduce){.progress-track span,.primary-action,.outline-action,.budget-item-card{transition:none}}
