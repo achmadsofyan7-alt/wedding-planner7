@@ -25,6 +25,22 @@ func TestIsDNSLookupError(t *testing.T) {
 	}
 }
 
+func TestOrderIPsPrefersIPv4(t *testing.T) {
+	addrs := []net.IPAddr{
+		{IP: net.ParseIP("64:ff9b::36e5:bd75")},
+		{IP: net.ParseIP("54.229.189.117")},
+		{IP: net.ParseIP("18.202.64.2")},
+		{IP: net.ParseIP("54.229.189.117")},
+	}
+	got := orderIPs(addrs)
+	if len(got) != 3 {
+		t.Fatalf("expected 3 unique IPs, got %v", got)
+	}
+	if got[0].To4() == nil || got[1].To4() == nil || got[2].To4() != nil {
+		t.Fatalf("expected IPv4 addresses first, got %v", got)
+	}
+}
+
 func TestNormalizePostgresURLSetsConnectTimeoutForRemote(t *testing.T) {
 	got := NormalizePostgresURL("postgresql://postgres.ref:pw@aws-1-eu-west-1.pooler.supabase.com:6543/postgres")
 	u, err := url.Parse(got)

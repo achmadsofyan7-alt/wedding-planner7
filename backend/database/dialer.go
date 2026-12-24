@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"time"
@@ -26,32 +27,32 @@ func (d *resilientDialer) DialTimeout(network, address string, timeout time.Dura
 }
 
 func (d *resilientDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	conn, err := d.primary.DialContext(ctx, network, address)
-	if err == nil {
-		return conn, nil
-	}
-	if !isDNSLookupError(err) {
-		return nil, err
-	}
 	host, port, splitErr := net.SplitHostPort(address)
 	if splitErr != nil || net.ParseIP(host) != nil {
-		return nil, err
+		return d.primary.DialContext(ctx, network, address)
 	}
-	ips := lookupFallbackIPs(ctx, host)
+	// Resolve once and prefer IPv4. On mobile/Termux networks, IPv6 NAT64
+	// addresses (64:ff9b::/96) often reset connections while IPv4 stays stable.
+	ips := resolveOrderedIPs(ctx, host)
 	if len(ips) == 0 {
-		return nil, err
+		return d.primary.DialContext(ctx, network, address)
 	}
-	lastErr := err
+	lastErr := error(nil)
 	for _, ip := range ips {
 		if ctx.Err() != nil {
-			lastErr = ctx.Err()
-			break
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
 		}
-		conn, dialErr := d.primary.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		if dialErr == nil {
+		conn, err := d.primary.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
 			return conn, nil
 		}
-		lastErr = dialErr
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("unable to resolve any address for host %s", host)
 	}
 	return nil, lastErr
 }
@@ -78,6 +79,36 @@ func isDNSLookupError(err error) bool {
 	return false
 }
 
+func resolveOrderedIPs(ctx context.Context, host string) []net.IP {
+	lookupCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	cancel()
+	if err == nil {
+		if ips := orderIPs(addrs); len(ips) > 0 {
+			return ips
+		}
+	}
+	return lookupFallbackIPs(ctx, host)
+}
+
+func orderIPs(addrs []net.IPAddr) []net.IP {
+	var ipv4, ipv6 []net.IP
+	seen := map[string]bool{}
+	for _, addr := range addrs {
+		key := addr.IP.String()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if v4 := addr.IP.To4(); v4 != nil {
+			ipv4 = append(ipv4, v4)
+		} else {
+			ipv6 = append(ipv6, addr.IP)
+		}
+	}
+	return append(ipv4, ipv6...)
+}
+
 func lookupFallbackIPs(ctx context.Context, host string) []net.IP {
 	for _, server := range []string{"1.1.1.1:53", "8.8.8.8:53"} {
 		server := server
@@ -94,22 +125,7 @@ func lookupFallbackIPs(ctx context.Context, host string) []net.IP {
 		if err != nil || len(addrs) == 0 {
 			continue
 		}
-		var ipv4, ipv6 []net.IP
-		seen := map[string]bool{}
-		for _, addr := range addrs {
-			key := addr.IP.String()
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			if v4 := addr.IP.To4(); v4 != nil {
-				ipv4 = append(ipv4, v4)
-			} else {
-				ipv6 = append(ipv6, addr.IP)
-			}
-		}
-		result := append(ipv4, ipv6...)
-		if len(result) > 0 {
+		if result := orderIPs(addrs); len(result) > 0 {
 			return result
 		}
 	}
